@@ -84,6 +84,39 @@ extern "C"
 #include "ti/drivers/rcl/commands/ble5.h"
 #include "ti/ble/stack_util/lib_opt/ctrl_stub_coex.h"
 
+/**
+ * @brief Per-use-case BLE coex priority configuration.
+ *
+ * Each field sets the RCL_Command_CoexPriority for the corresponding RCL command
+ * issued by the LL for that operation.
+ *
+ * ll_coex.c provides a __attribute__((weak)) definition of llCoexBleUseCasePriority
+ * with all fields set to RCL_CoexPriority_High. When BLE coex is enabled in
+ * SysConfig, the XDT template (ble_config.c.xdt for full BLE builds,
+ * ble_controller_config.c.xdt for controller-only builds) generates a strong
+ * definition into the SysConfig output file that overrides the weak one, using
+ * the user-configured priorities. If coex is not enabled in SysConfig, or if no
+ * SysConfig-generated file is linked, the weak all-High definition from ll_coex.c
+ * takes effect.
+ *
+ * SysConfig defaults: scanner and periodicScanner = Low; all others = High.
+ */
+typedef struct {
+    RCL_Command_CoexPriority advertiser;         /*!< RCL_CmdBle5Advertiser */
+    RCL_Command_CoexPriority auxAdvertiser;      /*!< RCL_CmdBle5AuxAdvertiser */
+    RCL_Command_CoexPriority periodicAdvertiser; /*!< RCL_CmdBle5PeriodicAdvertiser */
+    RCL_Command_CoexPriority initiator;          /*!< RCL_CmdBle5Initiator */
+    RCL_Command_CoexPriority scanner;            /*!< RCL_CmdBle5Scanner */
+    RCL_Command_CoexPriority periodicScanner;    /*!< RCL_CmdBle5PeriodicScanner */
+    RCL_Command_CoexPriority connection;         /*!< RCL_CmdBle5Connection */
+    RCL_Command_CoexPriority genericRx;          /*!< RCL_CmdBle5GenericRx */
+    RCL_Command_CoexPriority genericTx;          /*!< RCL_CmdBle5GenericTx */
+    RCL_Command_CoexPriority ctxGenericTx;       /*!< RCL_CtxGenericTx */
+    RCL_Command_CoexPriority chAssessment;       /*!< RCL_CmdBle5ChAssessment */
+} llCoexBleUseCasePriority_t;
+
+extern const llCoexBleUseCasePriority_t llCoexBleUseCasePriority;
+
 RCL_CmdBle5Advertiser LL_COEX_RCL_CmdBle5Advertiser_DefaultRuntime(void);
 RCL_CmdBle5AuxAdvertiser LL_COEX_RCL_CmdBle5AuxAdvertiser_DefaultRuntime(void);
 RCL_CmdBle5PeriodicAdvertiser LL_COEX_RCL_CmdBle5PeriodicAdvertiser_DefaultRuntime(void);
