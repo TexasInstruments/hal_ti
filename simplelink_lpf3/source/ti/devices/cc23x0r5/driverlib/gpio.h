@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_gpio__include
-#define ti_devices_gpio__include
+#ifndef __GPIO_H__
+#define __GPIO_H__
 
 //*****************************************************************************
 //
@@ -781,4 +781,4 @@ __STATIC_INLINE void GPIOSetEventEnableMultiDio(uint64_t dioMask, uint64_t bitVe
 //
 //*****************************************************************************
 
-#endif // ti_devices_gpio__include
+#endif // __GPIO_H__

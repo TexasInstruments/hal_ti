@@ -40,8 +40,8 @@
  *  crypto engine.
  ******************************************************************************/
 
-#ifndef ti_devices_aes__include
-#define ti_devices_aes__include
+#ifndef __AES_H__
+#define __AES_H__
 
 #include <stdint.h>
 
@@ -689,4 +689,4 @@ __STATIC_INLINE void AESDisableDMA(void)
 }
 #endif
 
-#endif /* ti_devices_aes__include */
+#endif /* __AES_H__ */

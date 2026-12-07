@@ -1,5 +1,5 @@
 /******************************************************************************
- *  Copyright (c) 2022-2026 Texas Instruments Incorporated
+ *  Copyright (c) 2022-2025 Texas Instruments Incorporated
  *
  *  Redistribution and use in source and binary forms, with or without
  *  modification, are permitted provided that the following conditions are met:
@@ -28,8 +28,8 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *
  ******************************************************************************/
-#ifndef ti_devices_sha2sw_config__include
-#define ti_devices_sha2sw_config__include
+#ifndef SHA2SW_CONFIG_H_
+#define SHA2SW_CONFIG_H_
 
 /** ============================================================================
  *  @file       sha2sw_config.h
@@ -124,4 +124,4 @@
 /*! @}*/
 /*! @}*/
 
-#endif /* ti_devices_sha2sw_config__include */
+#endif /* SHA2SW_CONFIG_H_ */

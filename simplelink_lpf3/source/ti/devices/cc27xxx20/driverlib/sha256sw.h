@@ -28,8 +28,8 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *
  ******************************************************************************/
-#ifndef ti_devices_sha256sw__include
-#define ti_devices_sha256sw__include
+#ifndef SHA256SW_H_
+#define SHA256SW_H_
 
 /** ============================================================================
  *  @file       sha256sw.h
@@ -359,4 +359,4 @@ extern int_fast16_t SHA256SWFinalize(SHA256SW_Handle handle, uint32_t digest[8])
 /*! @}*/
 /*! @}*/
 
-#endif /* ti_devices_sha256sw__include */
+#endif /* SHA256SW_H_ */

@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_adc__include
-#define ti_devices_adc__include
+#ifndef __ADC_H__
+#define __ADC_H__
 
 //*****************************************************************************
 //
@@ -899,4 +899,4 @@ extern void ADCSetAdjustmentOffset_veneer(uint32_t reference);
 //
 //*****************************************************************************
 
-#endif // ti_devices_adc__include
+#endif //  __ADC_H__

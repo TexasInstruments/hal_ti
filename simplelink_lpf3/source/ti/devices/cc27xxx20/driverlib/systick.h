@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_systick__include
-#define ti_devices_systick__include
+#ifndef __SYSTICK_H__
+#define __SYSTICK_H__
 
 //*****************************************************************************
 //
@@ -273,4 +273,4 @@ __STATIC_INLINE uint32_t SysTickGetValue(void)
 //
 //*****************************************************************************
 
-#endif // ti_devices_systick__include
+#endif // __SYSTICK_H__

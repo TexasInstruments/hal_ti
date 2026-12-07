@@ -4,7 +4,7 @@
  *  Description:    Defines and prototypes for the ULL instruction wrapper
  *                  functions.
  *
- *  Copyright (c) 2024-2026 Texas Instruments Incorporated
+ *  Copyright (c) 2024-2025 Texas Instruments Incorporated
  *
  *  Redistribution and use in source and binary forms, with or without
  *  modification, are permitted provided that the following conditions are met:
@@ -34,8 +34,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_ull__include
-#define ti_devices_ull__include
+#ifndef __ULL_H__
+#define __ULL_H__
 
 //*****************************************************************************
 //
@@ -109,4 +109,4 @@ __STATIC_INLINE void ULLSync(void)
 //
 //*****************************************************************************
 
-#endif // ti_devices_ull__include
+#endif // __ULL_H__

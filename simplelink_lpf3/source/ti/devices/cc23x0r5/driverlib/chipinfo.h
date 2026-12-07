@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_chipinfo__include
-#define ti_devices_chipinfo__include
+#ifndef __CHIP_INFO_H__
+#define __CHIP_INFO_H__
 
 //*****************************************************************************
 //
@@ -161,4 +161,4 @@ extern void ChipInfoGetBleAddr(uint8_t *pBleAddr);
 //
 //*****************************************************************************
 
-#endif // ti_devices_chipinfo__include
+#endif // __CHIP_INFO_H__

@@ -3,7 +3,7 @@
  *
  *  Description:    Defines and prototypes for the uDMA controller.
  *
- *  Copyright (c) 2022-2026 Texas Instruments Incorporated
+ *  Copyright (c) 2022-2024 Texas Instruments Incorporated
  *
  *  Redistribution and use in source and binary forms, with or without
  *  modification, are permitted provided that the following conditions are met:
@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_udma__include
-#define ti_devices_udma__include
+#ifndef __UDMA_H__
+#define __UDMA_H__
 
 //*****************************************************************************
 //
@@ -953,4 +953,4 @@ __STATIC_INLINE void uDMAClearChannelPriority(uint32_t channelBitMask)
 //
 //*****************************************************************************
 
-#endif // ti_devices_udma__include
+#endif //  __UDMA_H__

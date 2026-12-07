@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_spi__include
-#define ti_devices_spi__include
+#ifndef __SPI_H__
+#define __SPI_H__
 
 //*****************************************************************************
 //
@@ -675,4 +675,4 @@ __STATIC_INLINE void SPIDisableDMA(uint32_t base, uint32_t dmaFlags)
 //
 //*****************************************************************************
 
-#endif // ti_devices_spi__include
+#endif // __SPI_H__

@@ -28,8 +28,8 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *
  ******************************************************************************/
-#ifndef ti_devices_sha2sw_common__include
-#define ti_devices_sha2sw_common__include
+#ifndef SHA2SW_COMMON_H_
+#define SHA2SW_COMMON_H_
 
 /*! ============================================================================
  *  @file       sha2sw_common.h
@@ -136,4 +136,4 @@ typedef enum
 /*! @}*/
 /*! @}*/
 
-#endif /* ti_devices_sha2sw_common__include */
+#endif /* SHA2SW_COMMON_H_ */

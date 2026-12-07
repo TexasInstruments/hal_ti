@@ -1,6 +1,5 @@
 /******************************************************************************
- *  Copyright (c) 2024-2026 Texas Instruments Incorporated
- *  All rights reserved.
+ *  Copyright (c) 2024-2025 Texas Instruments Incorporated. All rights reserved.
  *
  *  Redistribution and use in source and binary forms, with or without
  *  modification, are permitted provided that the following conditions are met:
@@ -32,8 +31,8 @@
  *
  *  \brief      ROM Hard API header file for applications
  ******************************************************************************/
-#ifndef ti_devices_hapi__include
-#define ti_devices_hapi__include
+#ifndef __HAPI_H__
+#define __HAPI_H__
 #include <stdint.h>
 #include <stdbool.h>
 #include "sha256sw.h"
@@ -598,4 +597,4 @@ extern void HapiWaitUs_veneer(uint32_t nUs);
 
 #endif
 
-#endif // ti_devices_hapi__include
+#endif //__HAPI_H__

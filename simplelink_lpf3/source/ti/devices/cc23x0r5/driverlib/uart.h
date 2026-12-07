@@ -34,8 +34,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_uart__include
-#define ti_devices_uart__include
+#ifndef __UART_H__
+#define __UART_H__
 
 //*****************************************************************************
 //
@@ -979,4 +979,4 @@ __STATIC_INLINE void UARTDisableFifoConcatenation(uint32_t base)
 //
 //*****************************************************************************
 
-#endif // ti_devices_uart__include
+#endif //  __UART_H__

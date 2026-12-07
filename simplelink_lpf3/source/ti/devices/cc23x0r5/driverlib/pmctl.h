@@ -3,7 +3,7 @@
  *
  *  Description:    Defines and prototypes for the PMCTL module.
  *
- *  Copyright (c) 2022-2026 Texas Instruments Incorporated
+ *  Copyright (c) 2022-2024 Texas Instruments Incorporated
  *
  *  Redistribution and use in source and binary forms, with or without
  *  modification, are permitted provided that the following conditions are met:
@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_pmctl__include
-#define ti_devices_pmctl__include
+#ifndef __PMCTL_H__
+#define __PMCTL_H__
 
 //*****************************************************************************
 //
@@ -62,7 +62,8 @@ extern "C" {
 #include "../inc/hw_memmap.h"
 #include "../inc/hw_pmctl.h"
 
-#include "../cmsis/device.h"
+#include "../cmsis/cc23x0r5.h"
+#include <core_cm0plus.h>
 
 //*****************************************************************************
 //
@@ -225,4 +226,4 @@ __STATIC_INLINE uint32_t PMCTLGetVoltageRegulator(void)
 //
 //*****************************************************************************
 
-#endif // ti_devices_pmctl__include
+#endif // __PMCTL_H__

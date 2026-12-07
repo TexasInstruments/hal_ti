@@ -1,5 +1,5 @@
 /******************************************************************************
- *  Copyright (c) 2022-2026 Texas Instruments Incorporated
+ *  Copyright (c) 2022-2025 Texas Instruments Incorporated
  *
  *  Redistribution and use in source and binary forms, with or without
  *  modification, are permitted provided that the following conditions are met:
@@ -40,8 +40,8 @@
  *  crypto engine.
  ******************************************************************************/
 
-#ifndef ti_devices_aes__include
-#define ti_devices_aes__include
+#ifndef __AES_H__
+#define __AES_H__
 
 #include <stdint.h>
 
@@ -689,4 +689,4 @@ __STATIC_INLINE void AESDisableDMA(void)
 }
 #endif
 
-#endif /* ti_devices_aes__include */
+#endif /* __AES_H__ */

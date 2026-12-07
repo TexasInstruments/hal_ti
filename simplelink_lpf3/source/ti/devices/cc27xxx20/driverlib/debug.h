@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_debug__include
-#define ti_devices_debug__include
+#ifndef __DEBUG_H__
+#define __DEBUG_H__
 
 //*****************************************************************************
 //
@@ -98,4 +98,4 @@ extern void __error__(char *pFilename, uint32_t line);
 //
 //*****************************************************************************
 
-#endif // ti_devices_debug__include
+#endif // __DEBUG_H__

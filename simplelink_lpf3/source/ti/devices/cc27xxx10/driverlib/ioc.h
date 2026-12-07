@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_ioc__include
-#define ti_devices_ioc__include
+#ifndef __IOC_H__
+#define __IOC_H__
 
 //*****************************************************************************
 //
@@ -508,4 +508,4 @@ __STATIC_INLINE void IOCSetEdgeDetectConfig(uint32_t dioNumber, uint32_t edgeDet
 //
 //*****************************************************************************
 
-#endif // ti_devices_ioc__include
+#endif // __IOC_H__

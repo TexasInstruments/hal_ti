@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_clkctl__include
-#define ti_devices_clkctl__include
+#ifndef __CLKCTL_H__
+#define __CLKCTL_H__
 
 //*****************************************************************************
 //
@@ -247,4 +247,4 @@ __STATIC_INLINE void CLKCTLDisableFlashLdoOffInIdle(void)
 //
 //*****************************************************************************
 
-#endif // ti_devices_clkctl__include
+#endif // __CLKCTL_H__

@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_setup__include
-#define ti_devices_setup__include
+#ifndef __SETUP_H__
+#define __SETUP_H__
 
 //*****************************************************************************
 //
@@ -101,4 +101,4 @@ extern void SetupTrimDevice(void);
 //
 //*****************************************************************************
 
-#endif // ti_devices_setup__include
+#endif //  __SETUP_H__

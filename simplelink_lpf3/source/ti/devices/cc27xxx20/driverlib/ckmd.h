@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_ckmd__include
-#define ti_devices_ckmd__include
+#ifndef __CKMD_H__
+#define __CKMD_H__
 
 //*****************************************************************************
 //
@@ -843,4 +843,4 @@ extern void CKMDSelectAfclk_veneer(uint32_t source);
 //
 //*****************************************************************************
 
-#endif // ti_devices_ckmd__include
+#endif // __CKMD_H__

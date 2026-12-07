@@ -3,7 +3,7 @@
  *
  *  Description:    Defines and prototypes for the NVIC Interrupt Controller
  *
- *  Copyright (c) 2022-2026 Texas Instruments Incorporated
+ *  Copyright (c) 2022-2025 Texas Instruments Incorporated
  *
  *  Redistribution and use in source and binary forms, with or without
  *  modification, are permitted provided that the following conditions are met:
@@ -33,8 +33,8 @@
  *
  ******************************************************************************/
 
-#ifndef ti_devices_interrupt__include
-#define ti_devices_interrupt__include
+#ifndef __INTERRUPT_H__
+#define __INTERRUPT_H__
 
 //*****************************************************************************
 //
@@ -61,7 +61,8 @@ extern "C" {
 #include "../inc/hw_ints.h"
 #include "../inc/hw_types.h"
 
-#include "../cmsis/device.h"
+#include "../cmsis/cc23x0r5.h"
+#include <core_cm0plus.h>
 
 #include "cpu.h"
 
@@ -406,4 +407,4 @@ __STATIC_INLINE bool IntDisableMaster(void)
 //
 //*****************************************************************************
 
-#endif // ti_devices_interrupt__include
+#endif // __INTERRUPT_H__
