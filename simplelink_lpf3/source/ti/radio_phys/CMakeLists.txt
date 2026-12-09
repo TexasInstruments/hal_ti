@@ -4,3 +4,5 @@
 if(CONFIG_SIMPLELINK_F3_RADIO_PHYS)
   add_subdirectory_ifdef(CONFIG_HAS_CC23X0_SDK cc23x0r5)
 endif()
+
+add_subdirectory_ifdef(CONFIG_SIMPLELINK_F3_CC14XX_RADIO_PHYS cc14)
