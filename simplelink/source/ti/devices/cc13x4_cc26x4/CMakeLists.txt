@@ -26,4 +26,7 @@
     driverlib/driverlib_release.c
     driverlib/aon_rtc.c
     driverlib/aon_event.c
+    #RF core patches
+    rf_patches/rf_patch_cpe_multi_protocol.c
+    rf_patches/rf_patch_mce_thread.c
   )
