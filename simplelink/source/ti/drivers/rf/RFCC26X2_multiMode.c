@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2015-2020, Texas Instruments Incorporated
+* Copyright (c) 2015-2026, Texas Instruments Incorporated
 * All rights reserved.
 *
 * Redistribution and use in source and binary forms, with or without
@@ -38,16 +38,19 @@
 
 #include <ti/drivers/Power.h>
 #include <ti/drivers/power/PowerCC26X2.h>
+#include <ti/drivers/power/PowerCC26X2_helpers.h>
 #include <ti/drivers/Temperature.h>
 #include <ti/drivers/rf/RF.h>
 #include <ti/drivers/utils/List.h>
 
 #include <ti/devices/DeviceFamily.h>
 #include DeviceFamily_constructPath(inc/hw_memmap.h)
+#include DeviceFamily_constructPath(inc/hw_memmap_common.h)
 #include DeviceFamily_constructPath(inc/hw_ints.h)
 #include DeviceFamily_constructPath(inc/hw_types.h)
 #include DeviceFamily_constructPath(inc/hw_rfc_rat.h)
 #include DeviceFamily_constructPath(inc/hw_rfc_dbell.h)
+#include DeviceFamily_constructPath(inc/hw_fcfg1.h)
 #include DeviceFamily_constructPath(driverlib/rfc.h)
 #include DeviceFamily_constructPath(driverlib/sys_ctrl.h)
 #include DeviceFamily_constructPath(driverlib/ioc.h)
@@ -77,6 +80,7 @@ typedef enum RF_FsmEvent_ {
     RF_FsmEventPowerDown        = (1UL << 3),   /* Used to initiate the power down sequence of the RF core. */
     RF_FsmEventInitChangePhy    = (1UL << 10),  /* Used to initiate the PHY change sequence. */
     RF_FsmEventFinishChangePhy  = (1UL << 11),  /* Used to finalize the PHY change sequence. */
+    RF_FsmEventTxPowerChange    = (1UL << 12),  /* Used to indicate a TX power change event. */
     RF_FsmEventCpeInt           = (1UL << 14),  /* Generated during command execution. */
     RF_FsmEventPowerStep        = (1UL << 29),  /* Generated during the power up sequence of RF core. */
     RF_FsmEventRunScheduler     = (1UL << 30)   /* Used to invoke the scheduler again to check for conflicts. */
@@ -125,19 +129,10 @@ typedef enum RF_ScheduleCmdStatus_ {
 
 /*-------------- Macros ---------------*/
 
-/* Zephyr already defines these, so undefining them */
-#ifdef MAX
-#undef MAX
-#endif
-#ifdef MIN
-#undef MIN
-#endif
-
-#define ABS(x)     (((x) < 0)   ? -(x) : (x))
-#define MAX(x,y)   (((x) > (y)) ?  (x) : (y))
-#define MIN(x,y)   (((x) < (y)) ?  (x) : (y))
-#define UDIFF(x,y) (((y) > (x)) ? ((y) - (x)) : ((~0) + (y) - (x) + (1)))
-#define ADD(x,y)   ((x > ((~0) - (y))) ? (~0) : ((x) + (y)))
+#define RF_MAX_U32(x,y)       ((((uint32_t)(x)) > ((uint32_t)(y))) ? ((uint32_t)(x)) : ((uint32_t)(y)))
+#define RF_MIN_U32(x,y)       ((((uint32_t)(x)) < ((uint32_t)(y))) ? ((uint32_t)(x)) : ((uint32_t)(y)))
+#define RF_WRAP_DIFF_U32(x,y) ((uint32_t)((uint32_t)(y) - (uint32_t)(x)))
+#define RF_ADD_SAT_U32(x,y)   (((uint32_t)x > ((~0u) - ((uint32_t)y))) ? (~0u) : (((uint32_t)x) + ((uint32_t)y)))
 
 /*-------------- Defines ---------------*/
 
@@ -223,6 +218,7 @@ typedef enum RF_ScheduleCmdStatus_ {
 #define RF_IEEE_ID_MASK                        0xFC00
 #define RF_IEEE_FG_CMD                         0x2C00
 /* Defines for to mask High-PA overrides. */
+#define RF_TXSUB1_ENABLED                      0xFFFE
 #define RF_TX20_ENABLED                        0xFFFF
 #define RF_TX20_PATYPE_ADDRESS                 0x21000345
 #define RF_TX20_PATYPE_MASK                    0x04
@@ -230,6 +226,7 @@ typedef enum RF_ScheduleCmdStatus_ {
 #define RF_TX20_GAIN_MASK                      0x003FFFFF
 #define RF_TX20_PATTERN                        TX20_POWER_OVERRIDE(0)
 #define RF_TXSTD_PATTERN                       TX_STD_POWER_OVERRIDE(0)
+#define RF_TXSUB1_PATTERN                      RF_TXSTD_PATTERN
 #define RF_TX_OVERRIDE_MASK                    0x000003FF
 #define RF_TX_OVERRIDE_SHIFT                   10
 #define RF_TX_OVERRIDE_INVALID_OFFSET          0xFF
@@ -278,11 +275,12 @@ typedef struct RF_CoreState_s RF_CoreState;
 /* RF core configuration.  */
 struct RF_CoreState_s
 {
-  RF_CoreStatus volatile status;
   RF_FsmStateFxn fxn;
   uint32_t       activeTimeUs;
+  RF_CoreStatus volatile status;
   bool           init;
   bool           manualXoscHfSelect;
+  bool           lastClientClosing;
 };
 
 /* RAT synchronization. */
@@ -302,6 +300,9 @@ typedef union RF_ConfigurePaCmd_u RF_ConfigurePaCmd;
 union RF_ConfigurePaCmd_u {
     rfc_CMD_SET_TX_POWER_t   tuneTxPower;
     rfc_CMD_SET_TX20_POWER_t tuneTx20Power;
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X4_CC26X4)
+    rfc_CMD_SET_TXSUB1_POWER_t tuneTxSub1Power;
+#endif
     rfc_CMD_CHANGE_PA_t      changePa;
 };
 
@@ -330,6 +331,19 @@ struct RF_Sch_s {
     uint8_t         issueRadioFreeCbFlags;                      /* Indicate if driver needs to issue RF_EventRadioFree callback {0:pre-emption, 1:requestAccess running, 2: reject command}. */
     uint8_t         cmdInsertFlags;                             /* Indicate if the command was inserted based on timing information. */
 };
+
+/* Radio setup information */
+struct  RF_RadioSetupInfo_s {
+    uint16_t* pTxPower;
+    uint32_t* pRegOverride;
+    uint32_t* pRegOverrideTxStd;
+    uint32_t* pRegOverrideTx20;
+    bool tx20FeatureAvailable;
+    uint8_t loDivider;
+    uint16_t frontEndMode;
+};
+
+typedef struct RF_RadioSetupInfo_s RF_RadioSetupInfo;
 
 /*-------------- RTOS objects ---------------*/
 
@@ -412,7 +426,7 @@ static uint32_t                 RF_rtcBeginSequence;  /* RTC timer value for swi
 static uint32_t                 RF_errTolValInUs;     /* max allowed error between RAT/RTC drift to enable resync at power-down (in us). */
 
 /* Counter of radio clients */
-static uint8_t                  RF_numClients;
+static volatile uint8_t         RF_numClients;
 
 /* Current HPOSC frequency offset */
 static int32_t                  RF_currentHposcFreqOffset;
@@ -459,7 +473,7 @@ static RF_Cmd*          RF_cmdAlloc(void);
 static RF_Cmd*          RF_cmdGet(RF_Handle h, RF_CmdHandle ch, uint8_t mask);
 static void             RF_cmdStoreEvents(RF_Cmd* pCmd, RF_EventMask events);
 static bool             RF_cmdDispatchTime(uint32_t* dispatchTimeClockTicks, bool conflict, RF_Cmd** pAbsCmd);
-static RF_Stat          RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flush, bool preempt);
+static RF_Stat          RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flush, bool preempt, bool blocking);
 static bool             RF_checkCmdFsError(void);
 static void             RF_cacheFsCmd(RF_Cmd* pCmd);
 static uint32_t         RF_discardPendCmd(RF_Handle h, RF_Cmd* pCmd, bool bFlushAll, bool bPreempt);
@@ -513,11 +527,14 @@ static void             RF_radioOpDoneCb(void);
 static RF_Op*           RF_findEndOfChain(RF_Op* pOp);
 static void             RF_applyRfCorePatch(bool mode);
 static bool             RF_isStateTransitionAllowed(void);
+static void             RF_waitForSetupDone(void);
 
 /* PA management */
-static RF_Stat          RF_updatePaConfiguration(RF_RadioSetup* radioSetup, RF_TxPowerTable_Value newValue, RF_ConfigurePaCmd* configurePaCmd);
+static RF_Stat          RF_updatePaConfiguration(const RF_RadioSetupInfo* radioSetupInfo, RF_TxPowerTable_Value newValue, RF_ConfigurePaCmd* configurePaCmd);
+static RF_Stat          RF_updateSub1GHzPaConfiguration(const RF_RadioSetupInfo* radioSetupInfo, RF_TxPowerTable_Value newValue, RF_ConfigurePaCmd* configurePaCmd);
 static void             RF_extractPaConfiguration(RF_Handle handle);
-static bool             RF_decodeOverridePointers(RF_RadioSetup* radioSetup, uint16_t** pTxPower, uint32_t** pRegOverride, uint32_t** pRegOverrideTxStd, uint32_t** pRegOverrideTx20);
+static void             RF_updateTxPowerImmediately(RF_Handle handle);
+static void             RF_decodeOverridePointers(RF_RadioSetup* radioSetup, RF_RadioSetupInfo* radioSetupInfo);
 static void             RF_attachOverrides(uint32_t* baseOverride, uint32_t* newOverride);
 static void             RF_detachOverrides(uint32_t* baseOverride, uint32_t* newOverride);
 
@@ -669,7 +686,7 @@ static void RF_cmdStoreEvents(RF_Cmd* pCmd, RF_EventMask events)
 static void RF_restartClockTimeout(ClockP_Handle clockHandle, uint32_t timeoutClockTicks)
 {
     /* Ceil the value at minimum 1 clock tick. */
-    timeoutClockTicks = MAX(timeoutClockTicks, 1);
+    timeoutClockTicks = RF_MAX_U32(timeoutClockTicks, 1);
 
     /* Reprogram the clock object. */
     ClockP_setTimeout(clockHandle, timeoutClockTicks);
@@ -693,7 +710,7 @@ static uint32_t RF_calculateDeltaTimeUs(uint32_t absTime, uint32_t nTotalPowerUp
     uint32_t currentTime = RF_getCurrentTime();
 
     /* Calculate the difference with the current timestamp. */
-    deltaTimeUs  = UDIFF(currentTime, absTime);
+    deltaTimeUs  = RF_WRAP_DIFF_U32(currentTime, absTime);
     deltaTimeUs /= RF_NUM_RAT_TICKS_IN_1_US;
 
     /* Check if delta time is greater than (powerup duration + power down duration) for a
@@ -702,7 +719,7 @@ static uint32_t RF_calculateDeltaTimeUs(uint32_t absTime, uint32_t nTotalPowerUp
         (deltaTimeUs <= RF_DISPATCH_MAX_TIME_US))
     {
         /* Dispatch command in the future */
-        return(MAX((deltaTimeUs - nTotalPowerUpDuration), 1));
+        return(RF_MAX_U32((deltaTimeUs - nTotalPowerUpDuration), 1));
     }
     else
     {
@@ -781,15 +798,27 @@ static bool RF_cmdDispatchTime(uint32_t* dispatchTimeClockTicks, bool conflict, 
             }
             else
             {
-                nTotalDuration = pCmd->pClient->clientConfig.nPowerUpDuration
-                                      + pCmd->pClient->clientConfig.nPowerUpDurationMargin
-                                      + (RF_RAT_COMPENSATION_TIME_US * RF_ratModule.numActiveChannels);
+                /* If radio wakes up to execute an FS command use nPowerUpDurationFs */
+                if ((pCmd->pOp->commandNo == CMD_FS) || (pCmd->pOp->commandNo == CMD_FS_OFF))
+                {
+                    nTotalDuration = pCmd->pClient->clientConfig.nPowerUpDurationFs
+                                    + pCmd->pClient->clientConfig.nPowerUpDurationMargin
+                                    + (RF_RAT_COMPENSATION_TIME_US * RF_ratModule.numActiveChannels);
+                }
+                else
+                {
+                    nTotalDuration = pCmd->pClient->clientConfig.nPowerUpDuration
+                                    + pCmd->pClient->clientConfig.nPowerUpDurationMargin
+                                    + (RF_RAT_COMPENSATION_TIME_US * RF_ratModule.numActiveChannels);
+                }
             }
 
             /* Calculate the remained time until this absolute event. The calculation takes
                into account the minimum power cycle time. */
-            *dispatchTimeClockTicks = ClockP_convertUsToSystemTicksFloor(
-                RF_calculateDeltaTimeUs(pCmd->startTime, nTotalDuration));
+            *dispatchTimeClockTicks = RF_calculateDeltaTimeUs(pCmd->startTime, nTotalDuration);
+
+            /* Scale the value to clock ticks*/
+            *dispatchTimeClockTicks /= ClockP_getSystemTickPeriod();
         }
         else
         {
@@ -821,7 +850,7 @@ static bool RF_ratIsRunning(void)
     bool status = false;
 
     /* If the RF core power domain is ON, read the clock of the RAT. */
-    if (HWREG(PRCM_BASE + PRCM_O_PDSTAT0) & PRCM_PDSTAT0_RFC_ON)
+    if (HWREG(PRCM_BASE + NONSECURE_OFFSET + PRCM_O_PDSTAT0) & PRCM_PDSTAT0_RFC_ON)
     {
         status = (bool)(HWREG(RFC_PWR_BASE + RFC_PWR_O_PWMCLKEN) & RFC_PWR_PWMCLKEN_RAT_M);
     }
@@ -1042,7 +1071,7 @@ static bool RF_ratDispatchTime(uint32_t* dispatchTimeClockTicks)
                                                                (RF_RAT_COMPENSATION_TIME_US * RF_ratModule.numActiveChannels));
 
                 /* Scale the value to clock ticks. */
-                uint32_t deltaTimeClockTicks = deltaTimeUs * 1000ULL / 30500;
+                uint32_t deltaTimeClockTicks = deltaTimeUs / ClockP_getSystemTickPeriod();
 
                 /* If this is the closest RAT event, update the timer. */
                 if (deltaTimeClockTicks < (*dispatchTimeClockTicks))
@@ -1372,8 +1401,7 @@ static uint8_t RF_wakeupNotification(uint8_t eventType, uint32_t *eventArg, uint
     if ((eventType == PowerCC26XX_AWAKE_STANDBY) && (ClockP_isActive(&RF_clkPowerUpObj)))
     {
         /* Calculate time (in us) until next trigger (assume next trigger is max ~70 min away) */
-        uint32_t timeInUsUntilNextTrig =
-            ClockP_convertSystemTicksToUsRound(ClockP_getTimeout(&RF_clkPowerUpObj));
+        uint32_t timeInUsUntilNextTrig = ClockP_getSystemTickPeriod() * ClockP_getTimeout(&RF_clkPowerUpObj);
 
         /* Check if the next trig time is close enough to the actual power up */
         if (timeInUsUntilNextTrig < RF_WAKEUP_DETECTION_WINDOW_IN_US)
@@ -1710,11 +1738,11 @@ static void RF_corePowerDown(void)
     uint32_t rtcTimestampB = (uint32_t) AONRTCCurrent64BitValueGet();
 
     /* Find the radio core active delta time since the last power up. */
-    deltaTimeInUs   = UDIFF(RF_rtcTimestampA, rtcTimestampB);
+    deltaTimeInUs   = RF_WRAP_DIFF_U32(RF_rtcTimestampA, rtcTimestampB);
     deltaTimeInUs >>= RF_RTC_CONV_TO_US_SHIFT;
 
     /* Accumulate the delta time with the previous active time windows. Avoid overflow. */
-    RF_core.activeTimeUs = ADD(RF_core.activeTimeUs, deltaTimeInUs);
+    RF_core.activeTimeUs = RF_ADD_SAT_U32(RF_core.activeTimeUs, deltaTimeInUs);
 
     /* Decide whether to send the CMD_SYNC_STOP_RAT command. If this is first power down (.init) or active time (activeTimeInUs)
        is longer than the time that can cause maximum allowed error between RAT and RTC clocks. Yielding will automatically fulfill
@@ -1784,9 +1812,9 @@ void RF_powerConstraintRelease(RF_PowerConstraintSrc src)
     RF_powerConstraint &= ~src;
 
     /* Check if all constraints are clear. */
-    if (RF_core.status != RF_CoreStatusPoweringDown &&
-	!(RF_powerConstraint & RF_PowerConstraintCmdQ)) {
-	/* Initiate power down if the above criterion is met.
+    if (!(RF_powerConstraint & RF_PowerConstraintCmdQ))
+    {
+        /* Initiate power down if the above criterion is met.
            The RAT timer though might will prevent us to proceed. */
         SwiP_or(&RF_swiFsmObj, RF_FsmEventPowerDown);
     }
@@ -1835,7 +1863,7 @@ static bool RF_calculateDispatchTime(uint32_t* dispatchTimeClockTicks)
     if (validCmdTime && validRatTime)
     {
         /* Determine if command execution or RAT event comes first. */
-        *dispatchTimeClockTicks = MIN(deltaTimeCmdClockTicks, deltaTimeRatClockTicks);
+        *dispatchTimeClockTicks = RF_MIN_U32(deltaTimeCmdClockTicks, deltaTimeRatClockTicks);
     }
     else if (validCmdTime)
     {
@@ -2008,16 +2036,99 @@ static bool RF_isRadioSetup(RF_Op* pOp)
 static void RF_initRadioSetup(RF_Handle handle)
 {
     /* Local variables. */
-    uint16_t* pTxPower             = NULL;
-    uint32_t* pRegOverride         = NULL;
-    uint32_t* pRegOverrideTxStd    = NULL;
-    uint32_t* pRegOverrideTx20     = NULL;
-    bool      tx20FeatureAvailable = false;
-    bool      update               = handle->clientConfig.bUpdateSetup;
+    RF_RadioSetupInfo radioSetupInfo;
+    bool              update           = handle->clientConfig.bUpdateSetup;
 
     /* Decode the setup command. */
     RF_RadioSetup* radioSetup = handle->clientConfig.pRadioSetup;
     radioSetup->common.status = IDLE;
+
+    /* Decode radio setup */
+    RF_decodeOverridePointers(radioSetup, &radioSetupInfo);
+    uint16_t oldTxPower = *radioSetupInfo.pTxPower;
+
+    if (radioSetupInfo.tx20FeatureAvailable)
+    {
+        uint8_t index;
+        /* Modify the divider and front-end specific override. This is to keep the override
+           list and the setup command in sync, even if the setup command was changed runtime
+           due to the changing stack configuration. */
+        if (radioSetupInfo.pRegOverrideTxStd)
+        {
+            index = RFCOverrideSearch(radioSetupInfo.pRegOverrideTxStd, RFC_FE_OVERRIDE_ADDRESS, RFC_FE_OVERRIDE_MASK, RFC_MAX_SEARCH_DEPTH);
+
+            if (index < RFC_MAX_SEARCH_DEPTH)
+            {
+                (radioSetupInfo.pRegOverrideTxStd)[index] = RFCAnaDivTxOverride(radioSetupInfo.loDivider, radioSetupInfo.frontEndMode);
+            }
+        }
+
+        if (radioSetupInfo.pRegOverrideTx20)
+        {
+            index = RFCOverrideSearch(radioSetupInfo.pRegOverrideTx20, RFC_FE_OVERRIDE_ADDRESS, RFC_FE_OVERRIDE_MASK, RFC_MAX_SEARCH_DEPTH);
+
+            if (index < RFC_MAX_SEARCH_DEPTH)
+            {
+                (radioSetupInfo.pRegOverrideTx20)[index] = RFCAnaDivTxOverride(radioSetupInfo.loDivider, RFC_FE_MODE_ESCAPE_VALUE);
+            }
+        }
+    }
+
+    /* Check if a power change is pending */
+    if (RF_currClient->state.newTxPower.rawValue != RF_TxPowerTable_INVALID_VALUE)
+    {
+        /* Output buffer required by the function; only the side effect of updating the setup command
+           is used here */
+        RF_ConfigurePaCmd configurePaCmd;
+
+        /* Update the setup command with the new settings. The return value is not checked as it was already validated. */
+        RF_updatePaConfiguration(&radioSetupInfo, RF_currClient->state.newTxPower, &configurePaCmd);
+
+        /* Power update will happen in radio setup */
+
+        /* Set invalid new TX power to indicate no change */
+        RF_currClient->state.newTxPower = (RF_TxPowerTable_Value){ .rawValue = RF_TxPowerTable_INVALID_VALUE,
+                                                                   .paType   = RF_TxPowerTable_DefaultPA };
+    }
+
+    /* Ensure that overrides are in sync with the selected PA. */
+    if (radioSetupInfo.tx20FeatureAvailable && (*radioSetupInfo.pTxPower == RF_TX20_ENABLED))
+    {
+ #if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X4_CC26X4)
+        /* Detach the Standard Gain overrides. It does nothing if it is not present. */
+        RF_detachOverrides(radioSetupInfo.pRegOverride, radioSetupInfo.pRegOverrideTxStd);
+#endif
+        /* Attach the High Gain overrides. It does nothing if the extra overrides are NULL. */
+        RF_attachOverrides(radioSetupInfo.pRegOverride, radioSetupInfo.pRegOverrideTx20);
+    }
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X4_CC26X4)
+    else if (radioSetupInfo.tx20FeatureAvailable && (*radioSetupInfo.pTxPower == RF_TXSUB1_ENABLED))
+    {
+        /* Detach the High Gain overrides. It does nothing if it is not present. */
+        RF_detachOverrides(radioSetupInfo.pRegOverride, radioSetupInfo.pRegOverrideTx20);
+        /* Attach the Standard Gain overrides. It does nothing if the extra overrides are NULL. */
+        RF_attachOverrides(radioSetupInfo.pRegOverride, radioSetupInfo.pRegOverrideTxStd);
+    }
+#endif
+    else
+    {
+        /* Detach the High Gain overrides. It does nothing if it is not present. */
+        RF_detachOverrides(radioSetupInfo.pRegOverride, radioSetupInfo.pRegOverrideTx20);
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X4_CC26X4)
+        /* Detach the Standard Gain overrides. It does nothing if it is not present. */
+        RF_detachOverrides(radioSetupInfo.pRegOverride, radioSetupInfo.pRegOverrideTxStd);
+#endif
+    }
+
+    if (radioSetupInfo.pRegOverrideTx20 != NULL)
+    {
+        if ((oldTxPower == RF_TX20_ENABLED || *radioSetupInfo.pTxPower != RF_TX20_ENABLED) ||
+            (oldTxPower != RF_TX20_ENABLED && *radioSetupInfo.pTxPower == RF_TX20_ENABLED))
+        {
+            /* Change of PA - update analog registers */
+            update = true;
+        }
+    }
 
     /* Adjust the setup command if needed. */
     switch (radioSetup->common.commandNo)
@@ -2060,25 +2171,10 @@ static void RF_initRadioSetup(RF_Handle handle)
     /* Clear the update request flag as it was handled by now. */
     handle->clientConfig.bUpdateSetup = false;
 
-    /* Decode if High Gain PA is available. */
-    tx20FeatureAvailable = RF_decodeOverridePointers(radioSetup, &pTxPower, &pRegOverride, &pRegOverrideTxStd, &pRegOverrideTx20);
-
-    /* Ensure that overrides are in sync with the selected PA. */
-    if (tx20FeatureAvailable && (*pTxPower == RF_TX20_ENABLED))
-    {
-        /* Attach the High Gain overrides. It does nothing if the extra overrides are NULL. */
-        RF_attachOverrides(pRegOverride, pRegOverrideTx20);
-    }
-    else
-    {
-        /* Detach the High Gain overrides. It does nothing if it is not present. */
-        RF_detachOverrides(pRegOverride, pRegOverrideTx20);
-    }
-
     /* Perform Software Temperature Controlled Crystal Oscillator compensation (SW TCXO), if enabled */
-    if(pfnUpdateHposcOverride != NULL)
+    if (pfnUpdateHposcOverride != NULL)
     {
-        pfnUpdateHposcOverride(pRegOverride);
+        pfnUpdateHposcOverride(radioSetupInfo.pRegOverride);
     }
 }
 
@@ -2105,9 +2201,10 @@ static void RF_dispatchNextCmd(void)
            doDispatchNow = true;
        }
        /* Or the current client wants to execute in the foreground on top of a background command */
-       else if (RF_cmdQ.pCurrCmdBg 
+       else if (RF_cmdQ.pCurrCmdBg
                 && (RF_cmdQ.pCurrCmdBg->pClient == pNextCmd->pClient)
-                && (pNextCmd->flags & RF_CMD_FG_CMD_FLAG))
+                && (pNextCmd->flags & RF_CMD_FG_CMD_FLAG)
+                && (NULL == RF_cmdQ.pCurrCmdFg))
        {
             /* Try to execute the foreground command. */
             doDispatchNow = true;
@@ -2130,7 +2227,7 @@ static void RF_dispatchNextCmd(void)
         SwiP_or(&RF_swiFsmObj, RF_FsmEventLastCommandDone);
     }
 
-    /* 
+    /*
      * Calculate the timestamp of the next command in the command queue.
      * `conflict` parameter (here opposite of doDistpatch) implicitly used to determine margin needed to execute incoming command.
      */
@@ -2164,7 +2261,7 @@ static void RF_dispatchNextCmd(void)
         {
             case RF_ExecuteActionAbortOngoing:
             {
-                RF_abortCmd(RF_cmdQ.pCurrCmdBg->pClient, RF_cmdQ.pCurrCmdBg->ch, false, true, true);
+                RF_abortCmd(RF_cmdQ.pCurrCmdBg->pClient, RF_cmdQ.pCurrCmdBg->ch, false, true, true, false);
                 /* Do not dispatch now, wait for abort to complete, then reschedule */
                 doDispatchNow = false;
             }
@@ -2173,7 +2270,7 @@ static void RF_dispatchNextCmd(void)
             case RF_ExecuteActionRejectIncoming:
             {
                 RF_Cmd *abortCmd = pConflictCmd ? pConflictCmd : pNextCmd;
-                RF_abortCmd(abortCmd->pClient, abortCmd->ch, false, false, true);
+                RF_abortCmd(abortCmd->pClient, abortCmd->ch, false, false, true, false);
                 /* Do not dispatch now, wait for abort to complete, then reschedule */
                 doDispatchNow = false;
             }
@@ -2182,7 +2279,7 @@ static void RF_dispatchNextCmd(void)
             case RF_ExecuteActionNone:
             default:
             {
-                /* 
+                /*
                  * Ignore command if conflict, and pick it up after current finishes.
                  * If no conflict, dispatch.
                  */
@@ -2235,7 +2332,7 @@ static void RF_dispatchNextCmd(void)
 
                 /* Invoke global callback to indicate start of command chain */
                 RF_invokeGlobalCallback(RF_GlobalEventCmdStart, (void*)pNextCmd);
-                
+
                 /* Send the radio operation to the RF core. */
                 RFCDoorbellSendTo((uint32_t)pOp);
 
@@ -2541,8 +2638,8 @@ static void RF_hposcRfCompensateFxn(int16_t currentTemperature,
             /* Radio is powered. Check if any actively running command */
             if (RF_cmdQ.pCurrCmdBg || RF_cmdQ.pCurrCmdFg)
             {
-                /* Command is running. Abort command and assure that both RF_EventCmdAborted and RF_EventCmdPreemptrf events are set */
-                RF_abortCmd(RF_cmdQ.pCurrCmdBg->pClient, RF_cmdQ.pCurrCmdBg->ch, false, false, true);
+                /* Command is running. Abort command and assure that both RF_EventCmdStopped and RF_EventCmdPreempt rf events are set */
+                RF_abortCmd(RF_cmdQ.pCurrCmdBg->pClient, RF_cmdQ.pCurrCmdBg->ch, true, false, true, false);
             }
 
             /* Update RFCore with the HPOSC frequency offset */
@@ -2558,7 +2655,8 @@ static void RF_hposcRfCompensateFxn(int16_t currentTemperature,
                                              (uintptr_t)NULL);
 
     if (status != Temperature_STATUS_SUCCESS) {
-        while(1);
+        /* Invoke global callback to indicate unsuccessful registration of temperature notification */
+        RF_invokeGlobalCallback(RF_GlobalEventTempNotifyFail, NULL);
     }
 }
 
@@ -2735,6 +2833,12 @@ static void RF_hwiCpe0PowerFsm(uintptr_t a0)
             /* Restart pending rat channels. */
             RF_ratRestartChannels();
 
+            /* Check if a TX power change happened while setting up radio, and if so, perform it */
+            if (RF_currClient != NULL && RF_currClient->state.newTxPower.rawValue != RF_TxPowerTable_INVALID_VALUE)
+            {
+                RF_updateTxPowerImmediately(RF_currClient);
+            }
+
             /* Dispatch the next command */
             RF_dispatchNextCmd();
         }
@@ -2845,7 +2949,7 @@ static void RF_setInactivityTimeout(void)
     uint8_t tmp = RF_RADIOFREECB_PREEMPT_FLAG | RF_RADIOFREECB_CMDREJECT_FLAG;
 
     /* If the radio was yielded, add the flag */
-    if (RF_currClient->state.bYielded)
+    if (RF_currClient && RF_currClient->state.bYielded)
     {
         tmp |= RF_RADIOFREECB_REQACCESS_FLAG;
     }
@@ -2872,7 +2976,7 @@ static void RF_setInactivityTimeout(void)
     }
 
     /* Set the inactivity time to the max between the two clients */
-    uint32_t inactivityTimeUs = MAX(inactivityTimeUsA, inactivityTimeUsB);
+    uint32_t inactivityTimeUs = RF_MAX_U32(inactivityTimeUsA, inactivityTimeUsB);
 
     /* If immediate power down is reuqested  */
     if (inactivityTimeUs == SemaphoreP_NO_WAIT)
@@ -2883,8 +2987,7 @@ static void RF_setInactivityTimeout(void)
     else if (inactivityTimeUs != SemaphoreP_WAIT_FOREVER)
     {
         /* Reprogram and start inactivity timer */
-        RF_restartClockTimeout(&RF_clkInactivityObj,
-            ClockP_convertUsToSystemTicksCeil(inactivityTimeUs));
+        RF_restartClockTimeout(&RF_clkInactivityObj, inactivityTimeUs/ClockP_getSystemTickPeriod());
     }
 }
 
@@ -2991,6 +3094,65 @@ static bool RF_isStateTransitionAllowed(void)
 }
 
 /*
+ *  Wait until radio setup has finished, for the case when radio setup is done as part of a
+ *  command, but the command itself has not started yet.
+ *
+ *  Input:  none
+ *  Return: none
+ */
+static void RF_waitForSetupDone(void)
+{
+    RF_CoreStatus rfCoreStatus;
+    do
+    {
+        rfCoreStatus = RF_core.status;
+    }
+    while ((rfCoreStatus == RF_CoreStatusPoweringUp) ||
+            (rfCoreStatus == RF_CoreStatusPhySwitching));
+}
+
+/*
+ *  Measure radio powerup time. If it is lesser than the previous run, update
+ *  the powerup duration value so that it can be used during next wake up.
+ *
+ *  Input:  *powerupDuration    Pointer to the powerup duration that needs updating
+ *  Return: none
+ */
+static void RF_updatePowerupDuration(uint32_t *powerupDuration)
+{
+    uint32_t rtcValTmp1;
+    uint32_t rtcValTmp2;
+    uint32_t prevPowerUpDuration;
+    /* Temporary storage to be able to compare the new value to the old measurement */
+    prevPowerUpDuration = *powerupDuration;
+
+    /* Take wake up timestamp and the current timestamp */
+    rtcValTmp1  = (uint32_t) RF_rtcTimestampA;
+    rtcValTmp2  = (uint32_t) AONRTCCurrent64BitValueGet();
+
+    /* Calculate the difference of the timestamps and convert it to us units */
+    *powerupDuration = RF_WRAP_DIFF_U32(rtcValTmp1, rtcValTmp2);
+    *powerupDuration >>= RF_RTC_CONV_TO_US_SHIFT;
+
+    /* Low pass filter on power up durations less than in the previous cycle */
+    if (prevPowerUpDuration > *powerupDuration)
+    {
+        /* Expect that the values are small and the calculation can be done in 32 bits */
+        *powerupDuration = (prevPowerUpDuration + *powerupDuration)/2;
+    }
+
+    /* Power up duration should be within certain upper and lower bounds */
+    if (*powerupDuration > RF_DEFAULT_POWER_UP_TIME)
+    {
+        *powerupDuration = RF_DEFAULT_POWER_UP_TIME;
+    }
+    else if (*powerupDuration < RF_DEFAULT_MIN_POWER_UP_TIME)
+    {
+        *powerupDuration = RF_DEFAULT_MIN_POWER_UP_TIME;
+    }
+}
+
+/*
  *  RF state machine function during power up state.
  *
  *  Input:  pObj - Pointer to RF object.
@@ -3055,7 +3217,7 @@ static void RF_fsmPowerUpState(RF_Object *pObj, RF_FsmEvent e)
         }
 
         /* Set the RF mode in the PRCM register (RF_open already verified that it is valid) */
-        HWREG(PRCM_BASE + PRCM_O_RFCMODESEL) = RF_currClient->clientConfig.pRfMode->rfMode;
+        HWREG(PRCM_BASE + NONSECURE_OFFSET + PRCM_O_RFCMODESEL) = RF_currClient->clientConfig.pRfMode->rfMode;
 
         /* Notiy the power driver that Standby is not allowed and RF core need to be powered */
         Power_setConstraint(PowerCC26XX_DISALLOW_STANDBY);
@@ -3146,8 +3308,7 @@ static void RF_fsmSetupState(RF_Object *pObj, RF_FsmEvent e)
         RF_Cmd* pCmdFirstPend = (RF_Cmd*)List_head(&RF_cmdQ.pPend);
         if (pCmdFirstPend && ((pCmdFirstPend->pOp->commandNo == CMD_FS) || (pCmdFirstPend->pOp->commandNo == CMD_FS_OFF)))
         {
-            /* First command is FS command so no need to chain an implicit FS command -> Reset nRtc1 */
-            RF_rtcTimestampA = 0;
+            /* Do Nothing */
         }
         else
         {
@@ -3163,6 +3324,13 @@ static void RF_fsmSetupState(RF_Object *pObj, RF_FsmEvent e)
                 RF_ratSyncCmd.start.condition.rule = COND_ALWAYS;
             }
         }
+
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X1_CC26X1)
+        /* Trim directly the radio register values based on the ID of setup command. */
+        rfTrim_t rfTrim;
+        RFCRfTrimRead((rfc_radioOp_t *)pRadioSetup, &rfTrim);
+        RFCRfTrimSet(&rfTrim);
+#endif
 
         /* Make sure system bus request is done by now */
         RF_dbellSyncOnAck();
@@ -3180,7 +3348,7 @@ static void RF_fsmSetupState(RF_Object *pObj, RF_FsmEvent e)
             /* Invoke the XOSC_HF switching */
             PowerCC26XX_switchXOSC_HF();
         }
-        else if (OSCClockSourceGet(OSC_SRC_CLK_HF) != OSC_XOSC_HF)
+        else if (PowerCC26X2_oscClockSourceGet(OSC_SRC_CLK_HF) != OSC_XOSC_HF)
         {
             /* If the XOSC_HF is not ready yet, only execute the first hal of the chain*/
             tmp->condition.rule = COND_NEVER;
@@ -3209,7 +3377,7 @@ static void RF_fsmXOSCState(RF_Object *pObj, RF_FsmEvent e)
     if ((e & RF_FsmEventPowerStep) || (e & RF_FsmEventWakeup))
     {
         /* If XOSC_HF is now ready */
-        if (OSCClockSourceGet(OSC_SRC_CLK_HF) == OSC_XOSC_HF)
+        if (PowerCC26X2_oscClockSourceGet(OSC_SRC_CLK_HF) == OSC_XOSC_HF)
         {
             /* Next state: RF_fsmActiveState */
             RF_core.fxn = RF_fsmActiveState;
@@ -3220,8 +3388,7 @@ static void RF_fsmXOSCState(RF_Object *pObj, RF_FsmEvent e)
         else
         {
             /* Clock source not yet switched to XOSC_HF: schedule new polling */
-            RF_restartClockTimeout(&RF_clkPowerUpObj,
-                ClockP_convertUsToSystemTicksRound(RF_XOSC_HF_SWITCH_CHECK_PERIOD_US));
+            RF_restartClockTimeout(&RF_clkPowerUpObj, RF_XOSC_HF_SWITCH_CHECK_PERIOD_US/ClockP_getSystemTickPeriod());
         }
     }
 }
@@ -3236,11 +3403,21 @@ static void RF_fsmXOSCState(RF_Object *pObj, RF_FsmEvent e)
 static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
 {
     volatile RF_Cmd* pCmd;
-    uint32_t rtcValTmp1;
-    uint32_t rtcValTmp2;
     RF_EventMask events;
     bool transitionAllowed;
     uint32_t key;
+
+    if (e & RF_FsmEventTxPowerChange)
+    {
+        if (RF_core.status == RF_CoreStatusActive)
+        {
+            /* Update TX power */
+            RF_updateTxPowerImmediately(pObj);
+        }
+        /* If the radio is not active, the change will be applied on the next
+           setup or immediately after it. The event may be cleared. */
+        e &= ~RF_FsmEventTxPowerChange;
+    }
 
     if (e & RF_FsmEventCpeInt)
     {
@@ -3281,7 +3458,7 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
     else if (e & RF_FsmEventPowerStep)
     {
         /* RF core boot process is now finished */
-        HWREG(PRCM_BASE + PRCM_O_RFCBITS) |= RF_BOOT1;
+        HWREG(PRCM_BASE + NONSECURE_OFFSET + PRCM_O_RFCBITS) |= RF_BOOT1;
 
         /* Release the constraint on the FLASH in IDLE */
         if (bDisableFlashInIdleConstraint)
@@ -3293,36 +3470,40 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
         /* Enter critical section */
         key = HwiP_disable();
 
-        /* Update power up duration if coming from the clkPowerUpFxn. Skip the calcualtion
-           if coming from boot, since the LF clock is derived from RCOSC_HF without calibration. */
-        if ((OSCClockSourceGet(OSC_SRC_CLK_LF) != OSC_RCOSC_HF)
+        /* Init last LF clock source to default boot source */
+        static uint32_t lfClockSourceLast = OSC_RCOSC_HF;
+
+        uint32_t lfClockSource = PowerCC26X2_oscClockSourceGet(OSC_SRC_CLK_LF);
+
+        /* Update power up duration if the LF clock is derived from the same source as the last check.
+            Reset the calculation if the LF clock source has changed */
+        if ((lfClockSource == lfClockSourceLast)
              && pObj->clientConfig.bMeasurePowerUpDuration
              && RF_rtcTimestampA)
         {
-            /* Temporary storage to be able to compare the new value to the old measurement */
-            uint32_t prevPowerUpDuration = pObj->clientConfig.nPowerUpDuration;
+            /* Dereference the active background command */
+            pCmd = (RF_Cmd*)RF_cmdQ.pCurrCmdBg;
 
-            /* Take wake up timestamp and the current timestamp */
-            rtcValTmp1  = (uint32_t) RF_rtcTimestampA;
-            rtcValTmp2  = (uint32_t) AONRTCCurrent64BitValueGet();
-
-            /* Calculate the difference of the timestamps and convert it to us units */
-            pObj->clientConfig.nPowerUpDuration   = UDIFF(rtcValTmp1, rtcValTmp2);
-            pObj->clientConfig.nPowerUpDuration >>= RF_RTC_CONV_TO_US_SHIFT;
-
-            /* Low pass filter on power up durations less than in the previous cycle */
-            if (prevPowerUpDuration > pObj->clientConfig.nPowerUpDuration)
+            /* If CMD_FS is the first command executed after powerup, a cached FS cmd is not executed,
+               thus the powerupduration is expected to be shorter and is stored in nPowerUpDurationFs */
+            if (pCmd && ((pCmd->pOp->commandNo == CMD_FS) || (pCmd->pOp->commandNo == CMD_FS_OFF)))
             {
-                /* Expect that the values are small and the calculation can be done in 32 bits */
-                pObj->clientConfig.nPowerUpDuration = (prevPowerUpDuration + pObj->clientConfig.nPowerUpDuration)/2;
+                RF_updatePowerupDuration(&(pObj->clientConfig.nPowerUpDurationFs));
             }
-
-            /* Power up duration should be within certain upper and lower bounds */
-            if ((pObj->clientConfig.nPowerUpDuration > RF_DEFAULT_POWER_UP_TIME) ||
-                (pObj->clientConfig.nPowerUpDuration < RF_DEFAULT_MIN_POWER_UP_TIME))
+            /* Any other command executed on powerup would mean an implicit FS command is executed
+               by the RF driver, so update nPowerUpduration. This duration includes the time required to
+               execute the implicit FS cmd previously cached by the RF Driver */
+            else
             {
-                pObj->clientConfig.nPowerUpDuration = RF_DEFAULT_POWER_UP_TIME;
+                RF_updatePowerupDuration(&(pObj->clientConfig.nPowerUpDuration));
             }
+        }
+        else
+        {
+            /* LF Clock source changed, reset power up duration measurement */
+            pObj->clientConfig.nPowerUpDuration = RF_DEFAULT_POWER_UP_TIME;
+            pObj->clientConfig.nPowerUpDurationFs = RF_DEFAULT_POWER_UP_TIME;
+            lfClockSourceLast = lfClockSource;
         }
 
         /* Exit critical section */
@@ -3460,6 +3641,13 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
                 }
             }
 
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X1_CC26X1)
+            /* Trim directly the radio register values based on the ID of setup command. */
+            rfTrim_t rfTrim;
+            RFCRfTrimRead((rfc_radioOp_t *)pRadioSetup, &rfTrim);
+            RFCRfTrimSet(&rfTrim);
+#endif
+
             /* Send the command chain */
             RF_dbellSubmitCmdAsync((uint32_t)pRadioSetup);
 
@@ -3493,14 +3681,14 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
             pErrCb(RF_currClient, RF_ERROR_CMDFS_SYNTH_PROG, RF_EventError);
         }
 
-        /* Only compute PHY switching time if rtcValTmp1 is not zero (was initialized) */
+        /* Only compute PHY switching time if RF_rtcBeginSequence is not zero (was initialized) */
         if (RF_rtcBeginSequence)
         {
             /* Record the timestamp for switching time measurement. */
-            rtcValTmp2 = (uint32_t) AONRTCCurrent64BitValueGet();
+            uint32_t RF_rtcEndSequence = (uint32_t) AONRTCCurrent64BitValueGet();
 
             /* Calculate how long it took to reconfigure the radio to a new phy. */
-            RF_currClient->clientConfig.nPhySwitchingDuration = UDIFF(RF_rtcBeginSequence, rtcValTmp2);
+            RF_currClient->clientConfig.nPhySwitchingDuration = RF_WRAP_DIFF_U32(RF_rtcBeginSequence, RF_rtcEndSequence);
             RF_currClient->clientConfig.nPhySwitchingDuration >>= RF_RTC_CONV_TO_US_SHIFT;
 
             /* Reset RF_rtcBeginSequence value at the end of phy switching sequence. */
@@ -3512,6 +3700,13 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
 
         /* Mark radio and client as being active */
         RF_core.status = RF_CoreStatusActive;
+
+        /* Check if a TX power change happened while PHY switching and if so, perform it */
+        if (pObj->state.newTxPower.rawValue != RF_TxPowerTable_INVALID_VALUE)
+        {
+            /* Do the TX power change event */
+            RF_updateTxPowerImmediately(pObj);
+        }
 
         /* Serve the callbacks if the queue was rearranged while PHY switching was performed. */
         if (List_head(&RF_cmdQ.pDone))
@@ -3527,20 +3722,11 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
     }
     else if (e & RF_FsmEventPowerDown)
     {
-        RF_CoreStatus previousStatus;
-
         /* Enter critical section. */
         key = HwiP_disable();
 
         /* Verify if the decision has not been reverted in the meantime. */
         transitionAllowed = RF_isStateTransitionAllowed();
-
-        /* Store the previous status in case the transition will be rejected */
-        previousStatus = RF_core.status;
-
-        /* Indicate that the RF core is being powered down from now.
-           This must be done early on to avoid nesting. */
-        RF_core.status = RF_CoreStatusPoweringDown;
 
         /* If possible, put the running RAT channels into pending state allowing to
            power down the RF core. */
@@ -3552,6 +3738,9 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
         /* If there is nothing prevent us to power down, proceed. */
         if (transitionAllowed)
         {
+            /* Indicate that the RF core is being powered down from now */
+            RF_core.status = RF_CoreStatusPoweringDown;
+
             /* Stop inactivity timer. */
             ClockP_stop(&RF_clkInactivityObj);
 
@@ -3571,7 +3760,7 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
             Power_releaseDependency(PowerCC26XX_DOMAIN_RFCORE);
 
             /* Closing all handles */
-            if (!RF_numClients)
+            if (RF_core.lastClientClosing)
             {
                 /* Release the semaphore to be sure no one is pending on it */
                 SemaphoreP_post(&RF_currClient->state.semSync);
@@ -3607,9 +3796,6 @@ static void RF_fsmActiveState(RF_Object *pObj, RF_FsmEvent e)
         }
         else
         {
-            /* Restore the previous status. */
-            RF_core.status = previousStatus;
-
             /* Exit ritical setion. */
             HwiP_restore(key);
         }
@@ -3657,11 +3843,18 @@ static void RF_init(void)
     /* Power init */
     Power_init();
 
-    /* Enable output RTC clock for Radio Timer Synchronization */
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT != DeviceFamily_PARENT_CC13X4_CC26X4)
+    /* Enable output RTC clock for Radio Timer Synchronization
+     *
+     * This is done by setup.c which executes on the secure side for
+     * CC13X4_CC26X3_CC26X4 devices. For all other devices it is not done by
+     * setup and needs to be done by the RF driver.
+     */
     HWREG(AON_RTC_BASE + AON_RTC_O_CTL) |= AON_RTC_CTL_RTC_UPD_EN_M;
+#endif
 
     /* Set the automatic bus request */
-    HWREG(PRCM_BASE + PRCM_O_RFCBITS) = RF_BOOT0;
+    HWREG(PRCM_BASE + NONSECURE_OFFSET + PRCM_O_RFCBITS) = RF_BOOT0;
 
     /* Initialize SWI used by the RF driver. */
     SwiP_Params_init(&params.sp);
@@ -3707,6 +3900,7 @@ static void RF_init(void)
     RF_core.init                      = false;
     RF_core.activeTimeUs              = 0;
     RF_core.manualXoscHfSelect        = false;
+    RF_core.lastClientClosing         = false;
     RF_ratModule.availableRatChannels = RF_DEFAULT_AVAILRATCH_VAL;
     RF_rtcTimestampA                  = 0;
     RF_rtcBeginSequence               = 0;
@@ -3725,7 +3919,7 @@ static void RF_init(void)
  *
  *  Input:  h         - Handle to the client calling this function.
  *          pCmd      - Pointer to the command where the cancelling should start with.
- *          bFlushAll - Decides weather one or more commands should be aborted.
+ *          bFlushAll - Decides whether one or more commands should be aborted.
  *  Return: Number of commands was terminated.
  */
 static uint32_t RF_discardPendCmd(RF_Handle h, RF_Cmd* pCmd, bool bFlushAll, bool bPreempt)
@@ -3799,12 +3993,14 @@ static uint32_t RF_discardPendCmd(RF_Handle h, RF_Cmd* pCmd, bool bFlushAll, boo
  *          preempt  - mark the command as the reason of aborting is preemption
  *  Return: status
  */
-static RF_Stat RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flush, bool preempt)
+static RF_Stat RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flush, bool preempt, bool blocking)
 {
     /* Assert */
     DebugP_assert(h != NULL);
 
     /* Initialize local variables */
+    bool doPend        = false;
+    bool waitForActive = false;
     RF_Cmd* pCmd       = NULL;
     RF_Stat status     = RF_StatInvalidParamsError;
     RF_EventMask event = graceful ? RF_EventCmdStopped : RF_EventCmdAborted;
@@ -3815,7 +4011,7 @@ static RF_Stat RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flu
     /* Handle FLUSH_ALL request */
     if (ch == RF_CMDHANDLE_FLUSH_ALL)
     {
-        /* Start to cancel the commands from the actively running onces if it belongs to this client. */
+        /* Start to cancel the commands from the actively running once if it belongs to this client. */
         if (RF_isClientOwner(h, RF_cmdQ.pCurrCmdBg))
         {
             pCmd = RF_cmdQ.pCurrCmdBg;
@@ -3844,10 +4040,11 @@ static RF_Stat RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flu
         if (pCmd->flags & RF_CMD_ALLOC_FLAG)
         {
             /* If the command we want to cancel is actively running. */
-            if ((pCmd == RF_cmdQ.pCurrCmdBg) || (pCmd == RF_cmdQ.pCurrCmdFg))
+            if (pCmd == RF_cmdQ.pCurrCmdBg)
             {
+                /* Canceling background command */
                 /* Flag that the command has been aborted. In IEEE 15.4 mode, this means
-                   aborting both the background and foreground commands. */
+                   aborting both the background and foreground commands when background is aborted. */
                 RF_cmdStoreEvents(RF_cmdQ.pCurrCmdBg, event);
                 RF_cmdStoreEvents(RF_cmdQ.pCurrCmdFg, event);
 
@@ -3857,10 +4054,48 @@ static RF_Stat RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flu
                 /* Send the abort/stop command through the doorbell to the RF core. */
                 RFCDoorbellSendTo(directCmd);
 
+                /* Pend on this command if requested */
+                doPend = blocking;
+
                 if (preempt)
                 {
                     /* Mark the command as being preempted. */
                     RF_cmdStoreEvents(RF_cmdQ.pCurrCmdBg, RF_EventCmdPreempted);
+                    RF_cmdStoreEvents(RF_cmdQ.pCurrCmdFg, RF_EventCmdPreempted);
+
+                    /* Subscribe the client for RadioFree callback. */
+                    RF_Sch.clientHndRadioFreeCb   = pCmd->pClient;
+                    RF_Sch.issueRadioFreeCbFlags |= RF_RADIOFREECB_PREEMPT_FLAG;
+                }
+
+                /* Remove all commands from the pend queue belong to this client. Only do it
+                   if it was explicitely requested through the flush argument. */
+                if (flush)
+                {
+                    RF_discardPendCmd(h, (RF_Cmd*)List_head(&RF_cmdQ.pPend), flush, preempt);
+                }
+
+                /* Return with success as we cancelled at least the currently running command. */
+                status = RF_StatSuccess;
+            }
+            else if (pCmd == RF_cmdQ.pCurrCmdFg)
+            {
+                /* Canceling foreground command */
+                /* Flag that the command has been aborted */
+                RF_cmdStoreEvents(RF_cmdQ.pCurrCmdFg, event);
+
+                /* Decode what method to use to terminate the ongoing FG radio operation. */
+                uint32_t directCmd = (graceful) ? CMDR_DIR_CMD(CMD_IEEE_STOP_FG) : CMDR_DIR_CMD(CMD_IEEE_ABORT_FG);
+
+                /* Send the abort/stop command through the doorbell to the RF core. */
+                RFCDoorbellSendTo(directCmd);
+
+                /* Pend on this command if requested */
+                doPend = blocking;
+
+                if (preempt)
+                {
+                    /* Mark the command as being preempted. */
                     RF_cmdStoreEvents(RF_cmdQ.pCurrCmdFg, RF_EventCmdPreempted);
 
                     /* Subscribe the client for RadioFree callback. */
@@ -3892,6 +4127,13 @@ static RF_Stat RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flu
                     {
                         SwiP_or(&RF_swiFsmObj, (RF_FsmEventLastCommandDone | RF_FsmEventRunScheduler));
                     }
+                    else
+                    {
+                        if (blocking)
+                        {
+                            waitForActive = true;
+                        }
+                    }
 
                     /* At least one command was cancelled. */
                     status = RF_StatSuccess;
@@ -3912,6 +4154,17 @@ static RF_Stat RF_abortCmd(RF_Handle h, RF_CmdHandle ch, bool graceful, bool flu
 
     /* Exit critical section */
     HwiP_restore(key);
+
+    /* Wait for system to be active if applicable */
+    if (waitForActive)
+    {
+        RF_waitForSetupDone();
+    }
+    /* Pend on running command if requested and applicable */
+    if (doPend)
+    {
+        RF_pendCmd(h, pCmd->ch, RF_TERMINATION_EVENT_MASK);
+    }
 
     /* Return with the result:
      - RF_StatSuccess if at least one command was cancelled.
@@ -4027,36 +4280,21 @@ static uint8_t RF_getPAOverrideOffsetAndValue(uint32_t* pOverride, uint32_t over
 }
 
 /*
- *  Helper function to find and replace the first override representing a High PA value.
+ *  Helper function to replace the first override representing a High PA value.
  *
  *  Input:  pOverride                     - Pointer to an override list to be searched.
- *          overridePattern               - Mask of override type to searh for.
- *          newValue                      - The new raw value the PA to be set to.
- *  Return: paOffset                      - Offset of the High PA override.
- *          RF_TX_OVERRIDE_INVALID_OFFSET - No override was found in the list. Hence nothing to replace.
+ *          paOffset                      - Offset of the High PA override, returned by RF_getPAOverrideOffsetAndValue().
+ *          newOverrideValue              - The new PA override value to be set.
+ *
  */
-static uint8_t RF_searchAndReplacePAOverride(uint32_t* pOverride, uint32_t overridePattern, uint32_t newValue)
+static void RF_replacePAOverride(uint32_t* pOverride, uint8_t paOffset, uint32_t newOverrideValue)
 {
-    /* Search for the particular override. */
-    uint8_t paOffset = RF_getPAOverrideOffsetAndValue(pOverride, overridePattern, NULL);
-
     /* If the override was found. */
     if (paOffset != RF_TX_OVERRIDE_INVALID_OFFSET)
     {
-        if (overridePattern == RF_TX20_PATTERN)
-        {
-            /* Replace the high PA gain with the new value. */
-            pOverride[paOffset] = TX20_POWER_OVERRIDE(newValue);
-        }
-        else
-        {
-            /* Replace the default PA gain with the new value. */
-            pOverride[paOffset] = TX_STD_POWER_OVERRIDE(newValue);
-        }
+        /* Replace the PA override with the new value. */
+        pOverride[paOffset] = newOverrideValue;
     }
-
-    /* Return with the offset of the PA override. */
-    return(paOffset);
 }
 
 /*
@@ -4114,95 +4352,63 @@ static void RF_detachOverrides(uint32_t* baseOverride, uint32_t* newOverride)
  *  Decode all the override pointers according to the type of the setup command.
  *
  *  Input:  radioSetup           - Pointer to the setup command to be evaluated.
- *  Return: tx20FeatureAvailable - true if the High Gain PA is available.
- *          pTxPower             - Pointer to the txPower field of setup command.
- *          pRegOverride         - Pointer to the base override list.
- *          pRegOverrideTxStd    - Pointer to the Default PA override list.
- *          pRegOverrideTx20     - Pointer to the High PA override list.
+ *  Output: radioSetupInfo       - Pointer to the radio setup information structure.
  */
-static bool RF_decodeOverridePointers(RF_RadioSetup* radioSetup, uint16_t** pTxPower, uint32_t** pRegOverride, uint32_t** pRegOverrideTxStd, uint32_t** pRegOverrideTx20)
+static void RF_decodeOverridePointers(RF_RadioSetup* radioSetup, RF_RadioSetupInfo* radioSetupInfo)
 {
-    /* Decode if High Gain PA is even available. */
-    bool tx20FeatureAvailable = (ChipInfo_GetChipType() == CHIP_TYPE_CC1352P) || (ChipInfo_GetChipType() == CHIP_TYPE_CC1352P7) ||
-                                (ChipInfo_GetChipType() == CHIP_TYPE_CC2652P);
+    /* Read FCFG user ID register for device identification */
+    uint32_t fcfg1UserId = ChipInfo_GetUserId();
+
+    /* Decode if High Gain PA is even available. Bit FCFG1:USER_ID.PA tells us PA availability. */
+    bool tx20FeatureAvailable = (( fcfg1UserId & FCFG1_USER_ID_PA_M ) >> FCFG1_USER_ID_PA_S );
+
+    radioSetupInfo->tx20FeatureAvailable = tx20FeatureAvailable;
 
     /* Only decode the offset of those fields which exist on this device. */
     if (tx20FeatureAvailable)
     {
-        /* Local variables. */
-        uint8_t loDivider;
-        uint8_t frontEndMode;
-        uint8_t index;
-
         /* Decode the offset of txPower field and all the override pointers
            available on the CC1352P/CC2652P devices. */
         switch (radioSetup->commandId.commandNo)
         {
             case (CMD_RADIO_SETUP):
-                *pTxPower          = &radioSetup->common_pa.txPower;
-                *pRegOverride      = radioSetup->common_pa.pRegOverride;
-                *pRegOverrideTxStd = radioSetup->common_pa.pRegOverrideTxStd;
-                *pRegOverrideTx20  = radioSetup->common_pa.pRegOverrideTx20;
+                radioSetupInfo->pTxPower          = &radioSetup->common_pa.txPower;
+                radioSetupInfo->pRegOverride      = radioSetup->common_pa.pRegOverride;
+                radioSetupInfo->pRegOverrideTxStd = radioSetup->common_pa.pRegOverrideTxStd;
+                radioSetupInfo->pRegOverrideTx20  = radioSetup->common_pa.pRegOverrideTx20;
 
-                /* Input to recalculation of overrides. */
-                loDivider          = radioSetup->common_pa.loDivider;
-                frontEndMode       = radioSetup->common_pa.config.frontEndMode;
+                radioSetupInfo->loDivider          = radioSetup->common_pa.loDivider & RF_LODIVIDER_MASK;
+                radioSetupInfo->frontEndMode       = radioSetup->common_pa.config.frontEndMode;
 
                 break;
             case (CMD_BLE5_RADIO_SETUP):
-                *pTxPower          = &radioSetup->ble5_pa.txPower;
-                *pRegOverride      = radioSetup->ble5_pa.pRegOverrideCommon;
-                *pRegOverrideTxStd = radioSetup->ble5_pa.pRegOverrideTxStd;
-                *pRegOverrideTx20  = radioSetup->ble5_pa.pRegOverrideTx20;
+                radioSetupInfo->pTxPower          = &radioSetup->ble5_pa.txPower;
+                radioSetupInfo->pRegOverride      = radioSetup->ble5_pa.pRegOverrideCommon;
+                radioSetupInfo->pRegOverrideTxStd = radioSetup->ble5_pa.pRegOverrideTxStd;
+                radioSetupInfo->pRegOverrideTx20  = radioSetup->ble5_pa.pRegOverrideTx20;
 
-                /* Input to recalculation of overrides. */
-                loDivider          = radioSetup->ble5_pa.loDivider;
-                frontEndMode       = radioSetup->ble5_pa.config.frontEndMode;
+                radioSetupInfo->loDivider          = radioSetup->ble5_pa.loDivider & RF_LODIVIDER_MASK;
+                radioSetupInfo->frontEndMode       = radioSetup->ble5_pa.config.frontEndMode;
 
                 break;
             case (CMD_PROP_RADIO_SETUP):
-                *pTxPower          = &radioSetup->prop_pa.txPower;
-                *pRegOverride      = radioSetup->prop_pa.pRegOverride;
-                *pRegOverrideTxStd = radioSetup->prop_pa.pRegOverrideTxStd;
-                *pRegOverrideTx20  = radioSetup->prop_pa.pRegOverrideTx20;
+                radioSetupInfo->pTxPower          = &radioSetup->prop_pa.txPower;
+                radioSetupInfo->pRegOverride      = radioSetup->prop_pa.pRegOverride;
+                radioSetupInfo->pRegOverrideTxStd = radioSetup->prop_pa.pRegOverrideTxStd;
+                radioSetupInfo->pRegOverrideTx20  = radioSetup->prop_pa.pRegOverrideTx20;
 
-                /* Input to recalculation of overrides. */
-                loDivider          = 0;
-                frontEndMode       = radioSetup->prop_pa.config.frontEndMode;
+                radioSetupInfo->loDivider          = 0;
+                radioSetupInfo->frontEndMode       = radioSetup->prop_pa.config.frontEndMode;
                 break;
             default:
-                *pTxPower          = &radioSetup->prop_div_pa.txPower;
-                *pRegOverride      = radioSetup->prop_div_pa.pRegOverride;
-                *pRegOverrideTxStd = radioSetup->prop_div_pa.pRegOverrideTxStd;
-                *pRegOverrideTx20  = radioSetup->prop_div_pa.pRegOverrideTx20;
+                radioSetupInfo->pTxPower          = &radioSetup->prop_div_pa.txPower;
+                radioSetupInfo->pRegOverride      = radioSetup->prop_div_pa.pRegOverride;
+                radioSetupInfo->pRegOverrideTxStd = radioSetup->prop_div_pa.pRegOverrideTxStd;
+                radioSetupInfo->pRegOverrideTx20  = radioSetup->prop_div_pa.pRegOverrideTx20;
 
-                /* Input to recalculation of overrides. */
-                loDivider          = radioSetup->prop_div_pa.loDivider;
-                frontEndMode       = radioSetup->prop_div_pa.config.frontEndMode;
+                radioSetupInfo->loDivider          = radioSetup->prop_div_pa.loDivider & RF_LODIVIDER_MASK;
+                radioSetupInfo->frontEndMode       = radioSetup->prop_div_pa.config.frontEndMode;
                 break;
-        }
-
-        /* Modify the divider and front-end specific override. This is to keep the override
-           list and the setup command in sync, even if the setup command was changed runtime
-           due to the changing stack configuration. */
-        if (*pRegOverrideTxStd)
-        {
-            index = RFCOverrideSearch(*pRegOverrideTxStd, RFC_FE_OVERRIDE_ADDRESS, RFC_FE_OVERRIDE_MASK, RFC_MAX_SEARCH_DEPTH);
-
-            if (index < RFC_MAX_SEARCH_DEPTH)
-            {
-                (*pRegOverrideTxStd)[index] = RFCAnaDivTxOverride(loDivider, frontEndMode);
-            }
-        }
-
-        if (*pRegOverrideTx20)
-        {
-            index = RFCOverrideSearch(*pRegOverrideTx20, RFC_FE_OVERRIDE_ADDRESS, RFC_FE_OVERRIDE_MASK, RFC_MAX_SEARCH_DEPTH);
-
-            if (index < RFC_MAX_SEARCH_DEPTH)
-            {
-                (*pRegOverrideTx20)[index] = RFCAnaDivTxOverride(loDivider, RFC_FE_MODE_ESCAPE_VALUE);
-            }
         }
     }
     else
@@ -4212,30 +4418,35 @@ static bool RF_decodeOverridePointers(RF_RadioSetup* radioSetup, uint16_t** pTxP
         switch (radioSetup->commandId.commandNo)
         {
             case (CMD_RADIO_SETUP):
-                *pTxPower     = &radioSetup->common.txPower;
-                *pRegOverride = radioSetup->common.pRegOverride;
+                radioSetupInfo->pTxPower     = &radioSetup->common.txPower;
+                radioSetupInfo->pRegOverride = radioSetup->common.pRegOverride;
+                radioSetupInfo->loDivider    = radioSetup->common.loDivider & RF_LODIVIDER_MASK;
+                radioSetupInfo->frontEndMode = radioSetup->common.config.frontEndMode;
                 break;
             case (CMD_BLE5_RADIO_SETUP):
-                *pTxPower     = &radioSetup->ble5.txPower;
-                *pRegOverride = radioSetup->ble5.pRegOverrideCommon;
+                radioSetupInfo->pTxPower     = &radioSetup->ble5.txPower;
+                radioSetupInfo->pRegOverride = radioSetup->ble5.pRegOverrideCommon;
+                radioSetupInfo->loDivider    = radioSetup->ble5.loDivider & RF_LODIVIDER_MASK;
+                radioSetupInfo->frontEndMode = radioSetup->ble5.config.frontEndMode;
                 break;
             case (CMD_PROP_RADIO_SETUP):
-                *pTxPower     = &radioSetup->prop.txPower;
-                *pRegOverride = radioSetup->prop.pRegOverride;
+                radioSetupInfo->pTxPower     = &radioSetup->prop.txPower;
+                radioSetupInfo->pRegOverride = radioSetup->prop.pRegOverride;
+                radioSetupInfo->loDivider    = 0;
+                radioSetupInfo->frontEndMode = radioSetup->prop.config.frontEndMode;
                 break;
             default:
-                *pTxPower     = &radioSetup->prop_div.txPower;
-                *pRegOverride = radioSetup->prop_div.pRegOverride;
+                radioSetupInfo->pTxPower     = &radioSetup->prop_div.txPower;
+                radioSetupInfo->pRegOverride = radioSetup->prop_div.pRegOverride;
+                radioSetupInfo->loDivider    = radioSetup->prop_div.loDivider & RF_LODIVIDER_MASK;
+                radioSetupInfo->frontEndMode = radioSetup->prop_div.config.frontEndMode;
                 break;
         }
 
         /* Force the value of non-existing pointers to be NULL. */
-        *pRegOverrideTxStd = NULL;
-        *pRegOverrideTx20  = NULL;
+        radioSetupInfo->pRegOverrideTxStd = NULL;
+        radioSetupInfo->pRegOverrideTx20  = NULL;
     }
-
-    /* Return if the High Gain PA feature is available or not. */
-    return (tx20FeatureAvailable);
 }
 
 /*
@@ -4248,7 +4459,8 @@ static bool RF_decodeOverridePointers(RF_RadioSetup* radioSetup, uint16_t** pTxP
  */
 static void RF_extractPaConfiguration(RF_Handle handle)
 {
-    /* Local variable to store the return value of function call. It is not used here. */
+    /* Output buffer required by the function; only the side effect of updating the setup command
+       is used here*/
     RF_ConfigurePaCmd configurePaCmd;
 
     /* Retrieve the PA configuration from the RF core itself. */
@@ -4258,7 +4470,9 @@ static void RF_extractPaConfiguration(RF_Handle handle)
 
     /* Update the setup command with the new settings. The change is now permanent
        and will be kept even if the RF core is powered off. */
-    RF_updatePaConfiguration(handle->clientConfig.pRadioSetup, value, &configurePaCmd);
+    RF_RadioSetupInfo radioSetupInfo;
+    RF_decodeOverridePointers(handle->clientConfig.pRadioSetup, &radioSetupInfo);
+    RF_updatePaConfiguration(&radioSetupInfo, value, &configurePaCmd);
 }
 
 /*
@@ -4292,109 +4506,103 @@ static void RF_updateHpOscOverride(uint32_t *pRegOverride)
             pRegOverride[index] = HPOSC_OVERRIDE(relFreqOffsetConverted);
         }
     }
-    else
-    {
-        /* Hange here if HPOSC_OVERRIDE override is not available. */
-        while(1);
-    }
 }
 
 /*
  *  Helper function to find and modify the PA selection and gain of the provided setup command.
  *
- *  Input:  radioSetup            - Setup command belong to the client.
+ *  Input:  radioSetupInfo        - Radio setup info from RF_decodeOverridePointers().
  *          newValue              - The new value the PA to be set to.
  *          configurePaCmd        - The immediate command to be used to apply the changes if the RF core is active.
+ *                                  NULL: Dry-run only with no settings update, to check that setting is valid
  *  Return: RF_StatSuccess        - The setup command was reconfigured.
  *          Otherwise             - An error occured.
  */
-static RF_Stat RF_updatePaConfiguration(RF_RadioSetup* radioSetup, RF_TxPowerTable_Value newValue, RF_ConfigurePaCmd* configurePaCmd)
+static RF_Stat RF_updatePaConfiguration(const RF_RadioSetupInfo* radioSetupInfo, RF_TxPowerTable_Value newValue, RF_ConfigurePaCmd* configurePaCmd)
 {
     /* Set the default return value to indicate success. */
     RF_Stat status = RF_StatSuccess;
 
-    /* Local variables. */
-    uint16_t* pTxPower          = NULL;
-    uint32_t* pRegOverride      = NULL;
-    uint32_t* pRegOverrideTxStd = NULL;
-    uint32_t* pRegOverrideTx20  = NULL;
-
-    /* Decode if High Gain PA is available. */
-    bool tx20FeatureAvailable = RF_decodeOverridePointers(radioSetup, &pTxPower, &pRegOverride, &pRegOverrideTxStd, &pRegOverrideTx20);
+    /* Decode if the frequency band used is Sub-1GHz. */
+    bool sub1GHz = (radioSetupInfo->loDivider != 0);
 
     /* The new value requires the deault PA. */
     if (newValue.paType == RF_TxPowerTable_DefaultPA)
     {
         /* On CC1352P/CC2652P devices with the correct override lists. */
-        if (tx20FeatureAvailable && pRegOverrideTxStd && pRegOverrideTx20)
+        if (radioSetupInfo->tx20FeatureAvailable && radioSetupInfo->pRegOverrideTxStd && radioSetupInfo->pRegOverrideTx20)
         {
-            /* Store the new value in the setup command. */
-            *pTxPower = (uint16_t) newValue.rawValue;
-
             /* Ensure that the gain within the overrides are also updated. */
-            RF_searchAndReplacePAOverride(pRegOverrideTxStd, RF_TXSTD_PATTERN, newValue.rawValue);
-
-            /* Detach the High Gain overrides. It does nothing if the overrides are not attached. */
-            RF_detachOverrides(pRegOverride, pRegOverrideTx20);
-
-            /* Return with the immediate command in the argument. */
-            configurePaCmd->changePa.commandNo    = CMD_CHANGE_PA;
-            configurePaCmd->changePa.pRegOverride = pRegOverrideTxStd;
-        }
-        else if (tx20FeatureAvailable)
-        {
-            /* Limited backward compatibility on CC1352P/CC2652P devices without the
-               proper override lists. Only gain tuning on the Default PA is available. */
-            if (*pTxPower != RF_TX20_ENABLED)
+            uint8_t paOffset = RF_getPAOverrideOffsetAndValue(radioSetupInfo->pRegOverrideTxStd, RF_TXSTD_PATTERN, NULL);
+            if (paOffset == RF_TX_OVERRIDE_INVALID_OFFSET)
             {
-                /* Store the new value in the setup command. */
-                *pTxPower = (uint16_t) newValue.rawValue;
-
-                /* Use the dedicated command to tune the gain */
-                configurePaCmd->tuneTxPower.commandNo = CMD_SET_TX_POWER;
-                configurePaCmd->tuneTxPower.txPower   = newValue.rawValue;
+                /* Cannot use the default gain PA without a proper override list
+                   that contains at least a placeholder gain entry. */
+                status = RF_StatInvalidParamsError;
             }
             else
             {
-                /* PA swithing is not allowed due to the missing overrides. */
+                if (configurePaCmd != NULL)
+                {
+                    /* Store the new value in the setup command. */
+                    *radioSetupInfo->pTxPower = (uint16_t) newValue.rawValue;
+
+                    RF_replacePAOverride(radioSetupInfo->pRegOverrideTxStd, paOffset, TX_STD_POWER_OVERRIDE(newValue.rawValue));
+
+                    /* Return with the immediate command in the argument. */
+                    configurePaCmd->changePa.commandNo    = CMD_CHANGE_PA;
+                    configurePaCmd->changePa.pRegOverride = radioSetupInfo->pRegOverrideTxStd;
+                }
+            }
+        }
+        else if (radioSetupInfo->tx20FeatureAvailable)
+        {
+            /* Limited backward compatibility on CC1352P/CC2652P devices without the
+               proper override lists. Only gain tuning on the Default PA is available. */
+            if (*radioSetupInfo->pTxPower != RF_TX20_ENABLED)
+            {
+                if (configurePaCmd != NULL)
+                {
+                    /* Store the new value in the setup command. */
+                    *radioSetupInfo->pTxPower = (uint16_t) newValue.rawValue;
+
+                    /* Use the dedicated command to tune the gain */
+                    configurePaCmd->tuneTxPower.commandNo = CMD_SET_TX_POWER;
+                    configurePaCmd->tuneTxPower.txPower   = newValue.rawValue;
+                }
+            }
+            else
+            {
+                /* PA switching is not allowed due to the missing overrides. */
                 status = RF_StatInvalidParamsError;
             }
         }
         else
         {
             /* On any other devices, just accept the new gain. */
-            *pTxPower = (uint16_t) newValue.rawValue;
+            if (configurePaCmd != NULL)
+            {
+                *radioSetupInfo->pTxPower = (uint16_t) newValue.rawValue;
 
-            /* Use the dedicated command to tune the gain. */
-            configurePaCmd->tuneTxPower.commandNo = CMD_SET_TX_POWER;
-            configurePaCmd->tuneTxPower.txPower   = newValue.rawValue;
+                /* Use the dedicated command to tune the gain. */
+                configurePaCmd->tuneTxPower.commandNo = CMD_SET_TX_POWER;
+                configurePaCmd->tuneTxPower.txPower   = newValue.rawValue;
+            }
+        }
+        /* Ensure dedicated configuration for Sub1-GHz client. */
+        if (sub1GHz && (status != RF_StatInvalidParamsError))
+        {
+            status = RF_updateSub1GHzPaConfiguration(radioSetupInfo, newValue, configurePaCmd);
         }
     }
     else
     {
         /* On CC1352P/CC2652P devices with the correct override lists. */
-        if (tx20FeatureAvailable && pRegOverrideTxStd && pRegOverrideTx20)
+        if (radioSetupInfo->tx20FeatureAvailable && radioSetupInfo->pRegOverrideTxStd && radioSetupInfo->pRegOverrideTx20)
         {
-            /* If the High Gain PA is available store the escape value in the setup
-               command and update the overrides. */
-            *pTxPower = (uint16_t) RF_TX20_ENABLED;
-
             /* Change the gain to the new value. */
-            RF_searchAndReplacePAOverride(pRegOverrideTx20, RF_TX20_PATTERN, newValue.rawValue);
-
-            /* Attach the High Gain overrides. */
-            RF_attachOverrides(pRegOverride, pRegOverrideTx20);
-
-            /* Return with the command argument to be used. */
-            configurePaCmd->changePa.commandNo    = CMD_CHANGE_PA;
-            configurePaCmd->changePa.pRegOverride = pRegOverrideTx20;
-        }
-        else if (tx20FeatureAvailable)
-        {
-            /* Limited backward compatibility on CC1352P/CC2652P devices without the
-               proper override lists. Only gain tuning on the High PA is available
-               if the gain override is present within the base override list.*/
-            if (RF_searchAndReplacePAOverride(pRegOverride, RF_TX20_PATTERN, newValue.rawValue) == RF_TX_OVERRIDE_INVALID_OFFSET)
+            uint8_t paOffset = RF_getPAOverrideOffsetAndValue(radioSetupInfo->pRegOverrideTx20, RF_TX20_PATTERN, NULL);
+            if (paOffset == RF_TX_OVERRIDE_INVALID_OFFSET)
             {
                 /* Cannot use the high gain PA without a proper override list
                    that contains at least a placeholder gain entry. */
@@ -4402,13 +4610,45 @@ static RF_Stat RF_updatePaConfiguration(RF_RadioSetup* radioSetup, RF_TxPowerTab
             }
             else
             {
-                /* If updating the override list with the gain value was succesful,
-                   set the escape value in the setup command. */
-                *pTxPower = (uint16_t) RF_TX20_ENABLED;
+                if (configurePaCmd != NULL)
+                {
+                    /* If the High Gain PA is available store the escape value in the setup
+                       command and update the overrides. */
+                    *radioSetupInfo->pTxPower = (uint16_t) RF_TX20_ENABLED;
 
-                /* Use the dedicated command to tune the gain. */
-                configurePaCmd->tuneTx20Power.commandNo = CMD_SET_TX20_POWER;
-                configurePaCmd->tuneTx20Power.tx20Power = newValue.rawValue;
+                    RF_replacePAOverride(radioSetupInfo->pRegOverrideTx20, paOffset, TX20_POWER_OVERRIDE(newValue.rawValue));
+
+                    /* Return with the command argument to be used. */
+                    configurePaCmd->changePa.commandNo    = CMD_CHANGE_PA;
+                    configurePaCmd->changePa.pRegOverride = radioSetupInfo->pRegOverrideTx20;
+                }
+            }
+        }
+        else if (radioSetupInfo->tx20FeatureAvailable)
+        {
+            /* Limited backward compatibility on CC1352P/CC2652P devices without the
+               proper override lists. Only gain tuning on the High PA is available
+               if the gain override is present within the base override list.*/
+            uint8_t paOffset = RF_getPAOverrideOffsetAndValue(radioSetupInfo->pRegOverride, RF_TX20_PATTERN, NULL);
+            if (paOffset == RF_TX_OVERRIDE_INVALID_OFFSET)
+            {
+                /* Cannot use the high gain PA without a proper override list
+                   that contains at least a placeholder gain entry. */
+                status = RF_StatInvalidParamsError;
+            }
+            else
+            {
+                if (configurePaCmd != NULL)
+                {
+                    RF_replacePAOverride(radioSetupInfo->pRegOverride, paOffset, TX20_POWER_OVERRIDE(newValue.rawValue));
+                    /* If updating the override list with the gain value was succesful,
+                    set the escape value in the setup command. */
+                    *radioSetupInfo->pTxPower = (uint16_t) RF_TX20_ENABLED;
+
+                    /* Use the dedicated command to tune the gain. */
+                    configurePaCmd->tuneTx20Power.commandNo = CMD_SET_TX20_POWER;
+                    configurePaCmd->tuneTx20Power.tx20Power = newValue.rawValue;
+                }
             }
         }
         else
@@ -4422,6 +4662,113 @@ static RF_Stat RF_updatePaConfiguration(RF_RadioSetup* radioSetup, RF_TxPowerTab
     return(status);
 }
 
+/*
+ *  Helper function to configure CC13x4 Sub-1GHz gain for the default PA
+ *
+ *  Input:  radioSetupInfo        - Radio setup info from RF_decodeOverridePointers().
+ *          newValue              - The new value the PA to be set to.
+ *          configurePaCmd        - The immediate command to be used to apply the changes if the RF core is active.
+ *                                  NULL: Dry-run only with no settings update, to check that setting is valid
+ *  Return: RF_StatSuccess        - The setup command was reconfigured.
+ *          Otherwise             - An error occured.
+ */
+static RF_Stat RF_updateSub1GHzPaConfiguration(const RF_RadioSetupInfo* radioSetupInfo, RF_TxPowerTable_Value newValue, RF_ConfigurePaCmd* configurePaCmd)
+{
+    /* Set the default return value to indicate success. */
+    RF_Stat status = RF_StatSuccess;
+
+/* The following feature and corresponding commands are only supported by device family cc13x4_cc26x4. */
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X4_CC26X4)
+
+    /* Local variables. */
+    uint8_t   paOffset          = RF_TX_OVERRIDE_INVALID_OFFSET;
+
+    /* Ensure that the gain within the correct override list is updated. */
+    if (radioSetupInfo->tx20FeatureAvailable && radioSetupInfo->pRegOverrideTxStd) {
+        paOffset = RF_getPAOverrideOffsetAndValue(radioSetupInfo->pRegOverrideTxStd, RF_TXSUB1_PATTERN, NULL);
+
+        if (configurePaCmd != NULL)
+        {
+            /* Store the Sub-1GHz flag value in the setup command. */
+            *radioSetupInfo->pTxPower = RF_TXSUB1_ENABLED;
+
+            RF_replacePAOverride(radioSetupInfo->pRegOverrideTxStd, paOffset, TX_STD_POWER_OVERRIDE(newValue.rawValue));
+
+            /* Use command CMD_CHANGE_PA to tune the gain. */
+            configurePaCmd->changePa.commandNo    = CMD_CHANGE_PA;
+            configurePaCmd->changePa.pRegOverride = radioSetupInfo->pRegOverrideTxStd;
+        }
+    }
+    else if (radioSetupInfo->pRegOverride)
+    {
+        paOffset = RF_getPAOverrideOffsetAndValue(radioSetupInfo->pRegOverride, RF_TXSUB1_PATTERN, NULL);
+
+        if (configurePaCmd != NULL)
+        {
+            /* Store the Sub-1GHz flag value in the setup command. */
+            *radioSetupInfo->pTxPower = RF_TXSUB1_ENABLED;
+
+            RF_replacePAOverride(radioSetupInfo->pRegOverride, paOffset, TX_STD_POWER_OVERRIDE(newValue.rawValue));
+
+            /* Use the dedicated command to tune the gain. */
+            configurePaCmd->tuneTxSub1Power.commandNo   = CMD_SET_TXSUB1_POWER;
+            configurePaCmd->tuneTxSub1Power.txSub1Power = newValue.rawValue;
+        }
+    }
+    else
+    {
+        /* PA configuration is not possible due to no override lists. */
+        status = RF_StatInvalidParamsError;
+    }
+
+    /* Ensure that the gain within the override list was successfully updated. */
+    if (paOffset == RF_TX_OVERRIDE_INVALID_OFFSET)
+    {
+        /* PA configuration is not possible due to missing power override. */
+        status = RF_StatInvalidParamsError;
+    }
+
+#endif
+
+    /* Return with the status. */
+    return(status);
+}
+
+/*
+ *  Helper function to do an immediate update of the TX power while the radio is running, provided a TX power change is pending
+ *
+ *  Input:  handle - Pointer to the client
+ */
+static void RF_updateTxPowerImmediately(RF_Handle handle)
+{
+    if (handle->state.newTxPower.rawValue != RF_TxPowerTable_INVALID_VALUE)
+    {
+        RF_RadioSetupInfo radioSetupInfo;
+        /* Update the TX power */
+        /* Placeholder of the command to be used to update the PA configuration within the RF core immediately. */
+        RF_ConfigurePaCmd configurePaCmd;
+
+        /* Find the radio setup information for the current client. */
+        RF_decodeOverridePointers(handle->clientConfig.pRadioSetup, &radioSetupInfo);
+
+        /* Update the setup command to make the changes permanent. */
+        RF_Stat status = RF_updatePaConfiguration(&radioSetupInfo, handle->state.newTxPower, &configurePaCmd);
+
+        /* If we managed to decode and cache the changes in the setup command. */
+        if (status == RF_StatSuccess)
+        {
+            /* Execute the necessary command to apply the changes. It only takes effect if the RF core
+            is active and we configure the current client. The IO configuration can be re-evaluated when
+            the RF core issues the PA_CHANGED interrupt. */
+            RF_runDirectImmediateCmd(handle, (uint32_t)&configurePaCmd, NULL);
+        }
+        /* Set invalid new TX power to indicate no change */
+        handle->state.newTxPower = (RF_TxPowerTable_Value){ .rawValue = RF_TxPowerTable_INVALID_VALUE,
+                                                            .paType   = RF_TxPowerTable_DefaultPA };
+    }
+}
+
+
 /*-------------- API functions ---------------*/
 /*
  * ======== RF_open ========
@@ -4429,11 +4776,47 @@ static RF_Stat RF_updatePaConfiguration(RF_RadioSetup* radioSetup, RF_TxPowerTab
  */
 RF_Handle RF_open(RF_Object *pObj, RF_Mode* pRfMode, RF_RadioSetup* pRadioSetup, RF_Params *params)
 {
+    /* Local variables. */
+    uint8_t index;
+
     /* Assert */
     DebugP_assert(pObj != NULL);
 
     /* Read available RF modes from the PRCM register */
-    uint32_t availableRfModes = HWREG(PRCM_BASE + PRCM_O_RFCMODEHWOPT);
+    uint32_t availableRfModes = HWREG(PRCM_BASE + NONSECURE_OFFSET + PRCM_O_RFCMODEHWOPT);
+
+    /* Check for illegal PHY mode in CC2672 device */
+    #if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X2_CC26X2)
+    /* Check for chip ID */
+    if ((ChipInfo_GetChipType() == CHIP_TYPE_CC2652P7) ||
+        (ChipInfo_GetChipType() == CHIP_TYPE_CC2652R7))
+    {
+        /* Check if Sub-1G frequency band is used */
+        if (pRadioSetup->commandId.commandNo == CMD_PROP_RADIO_DIV_SETUP)
+        {
+            if (pRadioSetup->prop_div.loDivider > 2)
+                /* If the data rate is NOT 100kbps or 500 kbps return NULL handle
+                   as this is an unsupported setting on this device */
+                if (! ((pRadioSetup->prop_div.symbolRate.preScale == 0x0F &&
+                        pRadioSetup->prop_div.symbolRate.rateWord == 0x10000) ||
+                       (pRadioSetup->prop_div.symbolRate.preScale == 0x0F &&
+                        pRadioSetup->prop_div.symbolRate.rateWord == 0x50000)))
+                {
+                    return(NULL);
+                }
+        }
+        else if (pRadioSetup->commandId.commandNo == CMD_RADIO_SETUP)
+        {
+            if (pRadioSetup->common.loDivider > 2)
+                return(NULL);
+        }
+        else if (pRadioSetup->commandId.commandNo == CMD_BLE5_RADIO_SETUP)
+        {
+            if (pRadioSetup->ble5.loDivider > 2)
+                return(NULL);
+        }
+    }
+    #endif
 
     /* Verify that the provided configuration is supported by this device.
        Reject any request which is not compliant. */
@@ -4454,17 +4837,41 @@ RF_Handle RF_open(RF_Object *pObj, RF_Mode* pRfMode, RF_RadioSetup* pRadioSetup,
         return(NULL);
     }
 
+    /* Verify that the HPOSC_OVERRIDE exists in the override list if SW TCXO is enabled */
+    if (pfnUpdateHposcOverride)
+    {
+        RF_RadioSetupInfo radioSetupInfo;
+        /* Get pointer to override list */
+        RF_decodeOverridePointers(pRadioSetup, &radioSetupInfo);
+
+        /* Search override list for HPOSC_OVERRIDE */
+        index = RFCOverrideSearch(radioSetupInfo.pRegOverride, RF_HPOSC_OVERRIDE_PATTERN, RF_HPOSC_OVERRIDE_MASK, RF_OVERRIDE_SEARCH_DEPTH);
+
+        /* Return NULL if HPOSC_OVERRIDE is not found on the override list */
+        if (index == 0xFF)
+        {
+            return(NULL);
+        }
+    }
+
     /* Enter critical section */
     uint32_t key = HwiP_disable();
 
     /* Check whether RF driver is accepting more clients */
-    if (RF_numClients < N_MAX_CLIENTS)
+    uint8_t numClients = RF_numClients;
+    if (numClients < N_MAX_CLIENTS)
     {
         /* Initialize shared objects on first client opening */
-        if (RF_numClients == 0) RF_init();
+        if (numClients == 0) RF_init();
 
         /* Save the new RF_Handle */
-        RF_Sch.clientHnd[RF_numClients++] = pObj;
+        uint8_t clientIdx = 0;
+        if (RF_Sch.clientHnd[0] != NULL)
+        {
+            clientIdx = 1;
+        }
+        RF_Sch.clientHnd[clientIdx] = pObj;
+        RF_numClients++;
 
         /* Exit critical section */
         HwiP_restore(key);
@@ -4489,11 +4896,15 @@ RF_Handle RF_open(RF_Object *pObj, RF_Mode* pRfMode, RF_RadioSetup* pRadioSetup,
         if (params->nPowerUpDuration)
         {
             pObj->clientConfig.nPowerUpDuration        = params->nPowerUpDuration;
+            /* Use same value of user provided power up duration even if the first cmd
+               is an Fs command */
+            pObj->clientConfig.nPowerUpDurationFs      = params->nPowerUpDuration;
             pObj->clientConfig.bMeasurePowerUpDuration = false;
         }
         else
         {
             pObj->clientConfig.nPowerUpDuration        = RF_DEFAULT_POWER_UP_TIME;
+            pObj->clientConfig.nPowerUpDurationFs      = RF_DEFAULT_POWER_UP_TIME;
             pObj->clientConfig.bMeasurePowerUpDuration = true;
         }
 
@@ -4518,6 +4929,10 @@ RF_Handle RF_open(RF_Object *pObj, RF_Mode* pRfMode, RF_RadioSetup* pRadioSetup,
 
         /* Initialize client state & variables to zero */
         memset((void*)&pObj->state, 0, sizeof(pObj->state));
+
+        /* Set invalid new TX power to indicate no change */
+        pObj->state.newTxPower = (RF_TxPowerTable_Value){ .rawValue = RF_TxPowerTable_INVALID_VALUE,
+                                                          .paType   = RF_TxPowerTable_DefaultPA };
 
         /* Initialize client specific semaphore object */
         SemaphoreP_constructBinary(&pObj->state.semSync, 0);
@@ -4544,7 +4959,6 @@ RF_Handle RF_open(RF_Object *pObj, RF_Mode* pRfMode, RF_RadioSetup* pRadioSetup,
  */
 void RF_close(RF_Handle h)
 {
-    /* Assert */
     DebugP_assert(h != NULL);
 
     /* If there is at least one active client */
@@ -4577,6 +4991,8 @@ void RF_close(RF_Handle h)
             /* Pend until the running command terminates */
             if (pCmd)
             {
+                /* If setup is in progress, let it finish */
+                RF_waitForSetupDone();
                 RF_pendCmd(h, pCmd->ch, RF_TERMINATION_EVENT_MASK);
             }
         }
@@ -4595,13 +5011,16 @@ void RF_close(RF_Handle h)
         }
 
         /* Check whether this is the last client */
-        if (--RF_numClients == 0)
+        if (RF_numClients == 1)
         {
             /* If this is the last client, set it to be the active client */
             RF_currClient = h;
 
             if (RF_core.status == RF_CoreStatusActive)
             {
+                /* Let handler know last client is closing */
+                RF_core.lastClientClosing = true;
+
                 /* Release the constraint on the RF resources */
                 RF_powerConstraintRelease(RF_PowerConstraintCmdQ);
 
@@ -4613,31 +5032,36 @@ void RF_close(RF_Handle h)
 
                 /* Enter critical section */
                 key = HwiP_disable();
+                RF_core.lastClientClosing = false;
             }
-
-            /* Unregister shared RTOS objects initalized during RF_init by the first client */
-            SwiP_destruct(&RF_swiFsmObj);
-            HwiP_destruct(&RF_hwiCpe0Obj);
-            SwiP_destruct(&RF_swiHwObj);
-            HwiP_destruct(&RF_hwiHwObj);
-            ClockP_destruct(&RF_clkPowerUpObj);
-            ClockP_destruct(&RF_clkInactivityObj);
-
-            /* Unregister temperature notify object if SW TCXO functionality is enabled. */
-            if(pfnTemperatureUnregisterNotify != NULL)
+            /* Check that RF_open has not been called to open a new client (so RF_numClients is still 1) */
+            if (RF_numClients == 1)
             {
-                pfnTemperatureUnregisterNotify(&RF_hposcRfCompNotifyObj);
-            }
+                /* Unregister shared RTOS objects initalized during RF_init by the first client */
+                SwiP_destruct(&RF_swiFsmObj);
+                HwiP_destruct(&RF_hwiCpe0Obj);
+                SwiP_destruct(&RF_swiHwObj);
+                HwiP_destruct(&RF_hwiHwObj);
+                ClockP_destruct(&RF_clkPowerUpObj);
+                ClockP_destruct(&RF_clkInactivityObj);
 
-            /* Unregister the wakeup notify callback */
-            Power_unregisterNotify(&RF_wakeupNotifyObj);
+                /* Unregister temperature notify object if SW TCXO functionality is enabled. */
+                if(pfnTemperatureUnregisterNotify != NULL)
+                {
+                    pfnTemperatureUnregisterNotify(&RF_hposcRfCompNotifyObj);
+                }
 
-            /* Release XOSC_HF dependency if it was set on board level. */
-            if (RFCC26XX_hwAttrs.xoscHfAlwaysNeeded == true)
-            {
-                Power_releaseDependency(PowerCC26XX_XOSC_HF);
+                /* Unregister the wakeup notify callback */
+                Power_unregisterNotify(&RF_wakeupNotifyObj);
+
+                /* Release XOSC_HF dependency if it was set on board level. */
+                if (RFCC26XX_hwAttrs.xoscHfAlwaysNeeded == true)
+                {
+                    Power_releaseDependency(PowerCC26XX_XOSC_HF);
+                }
             }
         }
+        RF_numClients--;
 
         /* If we're the current RF client, stop being it */
         if (RF_currClient == h)
@@ -5010,19 +5434,32 @@ RF_EventMask RF_pendCmd(RF_Handle h, RF_CmdHandle ch, RF_EventMask bmEvent)
 
     /* Expand the pend mask to accept RF_EventLastCmdDone and RF_EventLastFGCmdDone events even if it is not given explicitely */
     bmEvent = (bmEvent | RF_TERMINATION_EVENT_MASK);
+    RF_EventMask pastifgExitPend = pCmd->pastifg & bmEvent;
+    /* Remove the aborted and stopped events unless command done is seen, as they are set early
+       and will eventually cause a last cmd done */
+    if (!(pastifgExitPend & (RF_EventLastCmdDone | RF_EventLastFGCmdDone)))
+    {
+        pastifgExitPend &= ~(RF_EventCmdAborted | RF_EventCmdStopped);
+    }
 
     /* If the command is being executed, but the event we pending on has already happend (i.e. in a chain),
        return the past events */
-    if (pCmd->pastifg & bmEvent)
+    if (pastifgExitPend != 0)
     {
+        /* Clear the handled past events so it is possible to pend again */
+        pCmd->pastifg &= ~pastifgExitPend;
+
         /* Exit critical section */
         SwiP_restore(key);
 
         /* Store the cause of returning */
-        h->state.unpendCause = pCmd->pastifg & bmEvent;
-
-        /* Clear the handled past events so it is possible to pend again */
-        pCmd->pastifg &= ~h->state.unpendCause;
+        RF_EventMask events = pastifgExitPend;
+        /* If the command was being aborted or stopped, remove the last cmd done events before reporting back */
+        if (events & (RF_EventCmdAborted | RF_EventCmdStopped))
+        {
+            events &= ~(RF_EventLastCmdDone | RF_EventLastFGCmdDone);
+        }
+        h->state.unpendCause = events;
 
         /* Return with the events */
         return(h->state.unpendCause);
@@ -5154,9 +5591,10 @@ RF_Stat RF_cancelCmd(RF_Handle h, RF_CmdHandle ch, uint8_t mode)
     bool graceful = (bool)(mode & RF_ABORT_GRACEFULLY);
     bool flush    = (bool)(mode & RF_ABORT_FLUSH_ALL);
     bool preempt  = (bool)(mode & RF_ABORT_PREEMPTION);
+    bool blocking = (bool)(mode & RF_ABORT_BLOCKING);
 
     /* Invoke the aborting process with the input arguments on a single command */
-    return(RF_abortCmd(h, ch, graceful, flush, preempt));
+    return(RF_abortCmd(h, ch, graceful, flush, preempt, blocking));
 }
 
 /*
@@ -5172,9 +5610,10 @@ RF_Stat RF_flushCmd(RF_Handle h, RF_CmdHandle ch, uint8_t mode)
     bool graceful = (bool)(mode & RF_ABORT_GRACEFULLY);
     bool flush    = true;
     bool preempt  = (bool)(mode & RF_ABORT_PREEMPTION);
+    bool blocking = (bool)(mode & RF_ABORT_BLOCKING);
 
     /* Abort multiple radio commands implicitly */
-    return(RF_abortCmd(h, ch, graceful, flush, preempt));
+    return(RF_abortCmd(h, ch, graceful, flush, preempt, blocking));
 }
 
 /*
@@ -5495,6 +5934,7 @@ RF_Stat RF_control(RF_Handle h, int8_t ctrl, void *args)
                the nPowerUpDuration need to be increased */
             h->clientConfig.bUpdateSetup      = true;
             h->clientConfig.nPowerUpDuration += RF_ANALOG_CFG_TIME_US;
+            h->clientConfig.nPowerUpDurationFs += RF_ANALOG_CFG_TIME_US;
             break;
 
         case RF_CTRL_SET_POWERUP_DURATION_MARGIN:
@@ -5641,8 +6081,7 @@ RF_Stat RF_requestAccess(RF_Handle h, RF_AccessParams *pParams)
         RF_Sch.accReq[clientIdx].priority = pParams->priority;
 
         /* Start timeout of the request. */
-        RF_restartClockTimeout(&h->state.clkReqAccess,
-            ClockP_convertUsToSystemTicksCeil(durationInUs));
+        RF_restartClockTimeout(&h->state.clkReqAccess, durationInUs/ClockP_getSystemTickPeriod());
 
         /* Set status to success after the access was granted. */
         status = RF_StatSuccess;
@@ -5671,19 +6110,18 @@ RF_Stat RF_setTxPower(RF_Handle handle, RF_TxPowerTable_Value value)
     /* Local variable stores the return value. */
     RF_Stat status;
 
-    /* Placeholder of the command to be used to update the PA configuration within the RF core immediately. */
-    RF_ConfigurePaCmd configurePaCmd;
-
-    /* Update the setup command to make the changes permanent. */
-    status = RF_updatePaConfiguration(handle->clientConfig.pRadioSetup, value, &configurePaCmd);
+    /* Find the radio setup information for the current client. */
+    RF_RadioSetupInfo radioSetupInfo;
+    RF_decodeOverridePointers(handle->clientConfig.pRadioSetup, &radioSetupInfo);
+    /* Check that the change is compatible with the settings */
+    status = RF_updatePaConfiguration(&radioSetupInfo, value, NULL);
 
     /* If we managed to decode and cache the changes in the setup command. */
     if (status == RF_StatSuccess)
     {
-        /* Execute the necessary command to apply the changes. It only takes effect if the RF core
-           is active and we configure the current client. The IO configuration can be re-evaluated when
-           the RF core issues the PA_CHANGED interrupt. */
-        RF_runDirectImmediateCmd(handle, (uint32_t)&configurePaCmd, NULL);
+        /* Set the new TX power and give an event to update */
+        handle->state.newTxPower = value;
+        SwiP_or(&RF_swiFsmObj, RF_FsmEventTxPowerChange);
     }
 
     /* Return with the status. */
@@ -5700,46 +6138,69 @@ RF_TxPowerTable_Value RF_getTxPower(RF_Handle handle)
     RF_TxPowerTable_Value value = { .rawValue = RF_TxPowerTable_INVALID_VALUE,
                                     .paType   = RF_TxPowerTable_DefaultPA};
 
-    /* Local variables. */
-    uint16_t* pTxPower          = NULL;
-    uint32_t* pRegOverride      = NULL;
-    uint32_t* pRegOverrideTxStd = NULL;
-    uint32_t* pRegOverrideTx20  = NULL;
-
-    /* Decode if High Gain PA is available. */
-    bool tx20FeatureAvailable = RF_decodeOverridePointers(handle->clientConfig.pRadioSetup, &pTxPower, &pRegOverride, &pRegOverrideTxStd, &pRegOverrideTx20);
-
-    /* Continue the search for the poper value if the High PA is used. */
-    if (*pTxPower == RF_TX20_ENABLED)
+    /* Check if a change is pending - if so, report the new value */
+    if (handle->state.newTxPower.rawValue != RF_TxPowerTable_INVALID_VALUE)
     {
-        /* Local variable. */
-        uint32_t rawValue;
-
-        /* Returning the High Gain PA gain is only possible if the P device is in use. */
-        if (tx20FeatureAvailable && pRegOverrideTxStd && pRegOverrideTx20)
-        {
-            if (RF_getPAOverrideOffsetAndValue(pRegOverrideTx20, RF_TX20_PATTERN, &rawValue) != RF_TX_OVERRIDE_INVALID_OFFSET)
-            {
-                /* Return the value found in the gain related list. */
-                value.rawValue = rawValue;
-                value.paType   = RF_TxPowerTable_HighPA;
-            }
-        }
-        else if (tx20FeatureAvailable)
-        {
-            if (RF_getPAOverrideOffsetAndValue(pRegOverride, RF_TX20_PATTERN, &rawValue) != RF_TX_OVERRIDE_INVALID_OFFSET)
-            {
-                /* As a backup option, parse the common list too. This is or backward compatibility
-                   and new software shall not rely on this feature. */
-                value.rawValue = rawValue;
-                value.paType   = RF_TxPowerTable_HighPA;
-            }
-        }
+        value = handle->state.newTxPower;
     }
     else
     {
-        /* The value in the .txPower field represents the output power.*/
-        value.rawValue = *pTxPower;
+        /* Local variables. */
+        uint32_t  rawValue          = RF_TxPowerTable_INVALID_VALUE;
+        RF_RadioSetupInfo radioSetupInfo;
+
+        /* Find the radio setup information for the current client. */
+        RF_decodeOverridePointers(handle->clientConfig.pRadioSetup, &radioSetupInfo);
+
+        /* Continue the search for the proper value if the High PA is used. */
+        if (*radioSetupInfo.pTxPower == RF_TX20_ENABLED)
+        {
+            /* Returning the High Gain PA gain is only possible if the P device is in use. */
+            if (radioSetupInfo.tx20FeatureAvailable && radioSetupInfo.pRegOverrideTxStd && radioSetupInfo.pRegOverrideTx20)
+            {
+                if (RF_getPAOverrideOffsetAndValue(radioSetupInfo.pRegOverrideTx20, RF_TX20_PATTERN, &rawValue) != RF_TX_OVERRIDE_INVALID_OFFSET)
+                {
+                    /* Return the value found in the gain related list. */
+                    value.rawValue = rawValue;
+                    value.paType   = RF_TxPowerTable_HighPA;
+                }
+            }
+            else if (radioSetupInfo.tx20FeatureAvailable)
+            {
+                if (RF_getPAOverrideOffsetAndValue(radioSetupInfo.pRegOverride, RF_TX20_PATTERN, &rawValue) != RF_TX_OVERRIDE_INVALID_OFFSET)
+                {
+                    /* As a backup option, parse the common list too. This is for backward compatibility
+                    and new software shall not rely on this feature. */
+                    value.rawValue = rawValue;
+                    value.paType   = RF_TxPowerTable_HighPA;
+                }
+            }
+        }
+#if defined(DeviceFamily_PARENT) && (DeviceFamily_PARENT == DeviceFamily_PARENT_CC13X4_CC26X4)
+        else if (*radioSetupInfo.pTxPower == RF_TXSUB1_ENABLED)
+        {
+            /* The Sub-1GHz gain override defualts to the regular override list, but will be in the standard TX override list when defined. */
+            if (radioSetupInfo.pRegOverrideTxStd)
+            {
+                if (RF_getPAOverrideOffsetAndValue(radioSetupInfo.pRegOverrideTxStd, RF_TXSUB1_PATTERN, &rawValue) != RF_TX_OVERRIDE_INVALID_OFFSET)
+                {
+                    value.rawValue = rawValue;
+                }
+            }
+            else if (radioSetupInfo.pRegOverride)
+            {
+                if (RF_getPAOverrideOffsetAndValue(radioSetupInfo.pRegOverride, RF_TXSUB1_PATTERN, &rawValue) != RF_TX_OVERRIDE_INVALID_OFFSET)
+                {
+                    value.rawValue = rawValue;
+                }
+            }
+        }
+#endif
+        else
+        {
+            /* The value in the .txPower field represents the output power.*/
+            value.rawValue = *radioSetupInfo.pTxPower;
+        }
     }
 
     /* Return with the decoded value. */
@@ -5820,20 +6281,20 @@ RF_TxPowerTable_Value RF_TxPowerTable_findValue(RF_TxPowerTable_Entry table[], i
  *  ======== RF_enableHPOSCTemperatureCompensation ========
  * Initializes the temperature compensation monitoring (SW TCXO)
  * This function enables RF synthesizer temperature compensation
- * It is intended for use on the SIP or BAW devices where compensation 
+ * It is intended for use on the SIP or BAW devices where compensation
  * coefficients are available inside the chip.
- * 
- * The name of the function is a misnomer, as it does not only apply to 
+ *
+ * The name of the function is a misnomer, as it does not only apply to
  * HPOSC (BAW) configuration, but will generically enable SW TCXO.
  */
-void RF_enableHPOSCTemperatureCompensation(void)
+RF_Stat RF_enableHPOSCTemperatureCompensation(void)
 {
     int_fast16_t status;
 
     Temperature_init();
 
     int16_t currentTemperature = Temperature_getTemperature();
-    
+
     status = Temperature_registerNotifyRange(&RF_hposcRfCompNotifyObj,
                                                 currentTemperature + RF_TEMP_LIMIT_3_DEGREES_CELSIUS,
                                                 currentTemperature - RF_TEMP_LIMIT_3_DEGREES_CELSIUS,
@@ -5845,6 +6306,7 @@ void RF_enableHPOSCTemperatureCompensation(void)
 
     if (status != Temperature_STATUS_SUCCESS)
     {
-        while(1);
+        return(RF_StatInvalidParamsError);
     }
+    return(RF_StatSuccess);
 }
