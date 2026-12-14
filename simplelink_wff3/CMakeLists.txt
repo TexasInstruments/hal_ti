@@ -29,8 +29,8 @@ if(CONFIG_HAS_CC35XX_SDK)
   if(CONFIG_SOC_SERIES_CC35XXE)
     zephyr_compile_definitions(DeviceFamily_CC35XX ${COMPILER})
     zephyr_compile_definitions(CC35XX)
-    if(CONFIG_WIFI_TI_CC35XX_TX_CTRL_BLK_NUM)
-      zephyr_compile_definitions(CTRL_BLK_ENTRIES_NUM=${CONFIG_WIFI_TI_CC35XX_TX_CTRL_BLK_NUM})
+    if(CONFIG_WIFI_TI_CC3XXX_TX_CTRL_BLK_NUM)
+      zephyr_compile_definitions(CTRL_BLK_ENTRIES_NUM=${CONFIG_WIFI_TI_CC3XXX_TX_CTRL_BLK_NUM})
     endif()
     zephyr_include_directories(
       .
