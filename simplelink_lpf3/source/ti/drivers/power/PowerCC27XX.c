@@ -229,6 +229,13 @@ static PowerLPF3_LfclkQualFxn PowerLPF3_lfclkQualFxn = NULL;
  */
 static bool PowerCC27XX_hfxtCompEnabled = false;
 
+/* Tracks whether the PowerLPF3_HFXT_AVAILABLE event has already occurred.
+ * This handles the race condition where HFXT settles and posts the
+ * notification before any client has registered for it (e.g. Power_init()
+ * starts HFXT at POST_KERNEL while a client registers at APPLICATION).
+ */
+static bool PowerCC27XX_hfxtAvailable = false;
+
 /* Configuration for polling-based HFXT temperature compensation */
 static PowerCC27XX_hfxtConfig PowerCC27XX_hfxtCompConfig;
 
@@ -652,6 +659,15 @@ int_fast16_t Power_registerNotify(Power_NotifyObj *notifyObj,
          * Power_NotifyObj.
          */
         List_put(&notifyList, (List_Elem *)notifyObj);
+
+        /* If HFXT is already available and this client registered for
+         * PowerLPF3_HFXT_AVAILABLE, invoke the callback immediately to handle
+         * the race where the event occurred before registration.
+         */
+        if (PowerCC27XX_hfxtAvailable && (eventTypes & PowerLPF3_HFXT_AVAILABLE))
+        {
+            notifyFxn(PowerLPF3_HFXT_AVAILABLE, 0, clientArg);
+        }
     }
 
     return status;
@@ -1671,6 +1687,11 @@ static void PowerCC27XX_oscillatorISR(uintptr_t arg)
 
             /* Allow standby again now that HFXT has finished starting */
             Power_releaseConstraint(PowerLPF3_DISALLOW_STANDBY);
+
+            /* Mark HFXT as available so late registrants get notified
+             * immediately.
+             */
+            PowerCC27XX_hfxtAvailable = true;
         }
     }
 
@@ -2581,6 +2602,9 @@ static void PowerCC27XX_initialHfxtAmpCompClockCb(uintptr_t searchDone)
 
         /* Allow standby again now that the optimal IREF value has been found */
         Power_releaseConstraint(PowerLPF3_DISALLOW_STANDBY);
+
+        /* Mark HFXT as available so late registrants get notified immediately */
+        PowerCC27XX_hfxtAvailable = true;
     }
 }
 
