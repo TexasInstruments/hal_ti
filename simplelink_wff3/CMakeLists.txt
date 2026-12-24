@@ -13,6 +13,7 @@ function(ti_mbedtls_configure_target target)
 endfunction()
 
 add_subdirectory(source/ti/devices)
+
 if(CONFIG_WIFI_TI_CC35XX)
   add_subdirectory(source/ti/drivers/net/wifi/wifi_host_driver)
   add_subdirectory(source/ti/drivers/net/wifi/wifi_platform/cc35xx)
@@ -28,9 +29,8 @@ if(CONFIG_HAS_CC35XX_SDK)
   if(CONFIG_SOC_SERIES_CC35XXE)
     zephyr_compile_definitions(DeviceFamily_CC35XX ${COMPILER})
     zephyr_compile_definitions(CC35XX)
-    zephyr_compile_definitions(CONFIG_TI_SIMPLELINK_DYNAMIC_DPL_OBJECTS)
-    if(CONFIG_WIFI_TI_CC35XX_TX_CTRL_BLK_NUM)
-      zephyr_compile_definitions(CTRL_BLK_ENTRIES_NUM=${CONFIG_WIFI_TI_CC35XX_TX_CTRL_BLK_NUM})
+    if(CONFIG_WIFI_TI_CC3XXX_TX_CTRL_BLK_NUM)
+      zephyr_compile_definitions(CTRL_BLK_ENTRIES_NUM=${CONFIG_WIFI_TI_CC3XXX_TX_CTRL_BLK_NUM})
     endif()
     zephyr_include_directories(
       .
@@ -260,12 +260,11 @@ if(CONFIG_WIFI_TI_CC33XX)
   add_subdirectory(source/ti/drivers/net/wifi/wifi_host_driver)
   add_subdirectory(source/ti/drivers/net/wifi/wifi_platform/cc33xx)
   add_subdirectory(third_party/hostap)
-  add_subdirectory(third_party/mbedTLS)
   add_subdirectory(source/ti/net/wifi_stack)
   add_subdirectory(source/ti/net/ble_interface)
   zephyr_compile_definitions(DeviceFamily_CC33XX ${COMPILER})
-  zephyr_compile_definitions(CONFIG_TI_SIMPLELINK_DYNAMIC_DPL_OBJECTS)
   zephyr_compile_definitions(CC33XX)
+  zephyr_compile_definitions(CC35XX)
   if(CONFIG_WIFI_TI_CC3XXX_TX_CTRL_BLK_NUM)
     zephyr_compile_definitions(CTRL_BLK_ENTRIES_NUM=${CONFIG_WIFI_TI_CC3XXX_TX_CTRL_BLK_NUM})
   endif()
@@ -278,6 +277,7 @@ if(CONFIG_WIFI_TI_CC33XX)
     source/ti/drivers/net/wifi/wifi_host_driver/inc_common
     source/ti/drivers/net/wifi/wifi_host_driver/inc_adapt
     source/ti/drivers/net/wifi/wifi_host_driver/trnspt_layer
+    ${ZEPHYR_MBEDTLS_MODULE_DIR}/include
   )
 
   zephyr_library()
