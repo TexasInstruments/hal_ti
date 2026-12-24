@@ -14,6 +14,9 @@
 #include DeviceFamily_constructPath(rf_patches/lrf_rfe_binary_ble5.h)
 #include DeviceFamily_constructPath(rf_patches/lrf_pbe_binary_ble5.h)
 #include DeviceFamily_constructPath(rf_patches/lrf_mce_binary_ble5_phac.h)
+#include DeviceFamily_constructPath(rf_patches/lrf_pbe_binary_ble_cs.h)
+#include DeviceFamily_constructPath(rf_patches/lrf_mce_binary_ble_cs.h)
+#include DeviceFamily_constructPath(rf_patches/lrf_rfe_binary_ble_cs.h)
 
 
 // ****************************************************************
@@ -449,5 +452,14 @@ const LRF_Config LRF_config = {
     .pbeImage = (const LRF_TOPsmImage*) LRF_PBE_binary_ble5,
     .mceImage = (const LRF_TOPsmImage*) LRF_MCE_binary_ble5_phac,
     .rfeImage = (const LRF_TOPsmImage*) LRF_RFE_binary_ble5,
+    .regConfigList = &LRF_regConfigList
+};
+
+// LRF_Config data structure for BLE Channel Sounding (High Performance, coherent PLL)
+// Required by hci_ti.c when CONFIG_BT_CHANNEL_SOUNDING: llUserConfig.lrfConfigCsPtr = &LRF_configBleCsHp
+const LRF_Config LRF_configBleCsHp = {
+    .pbeImage = (const LRF_TOPsmImage*) LRF_PBE_binary_ble_cs,
+    .mceImage = (const LRF_TOPsmImage*) LRF_MCE_binary_ble_cs,
+    .rfeImage = (const LRF_TOPsmImage*) LRF_RFE_binary_ble_cs,
     .regConfigList = &LRF_regConfigList
 };
