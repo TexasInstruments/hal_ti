@@ -32,6 +32,7 @@ zephyr_library()
 zephyr_library_link_libraries(subsys__bluetooth)
 
 zephyr_include_directories(controller/hci)
+zephyr_include_directories(controller/ll)
 zephyr_include_directories(stack_util)
 
 # ESL profile includes
